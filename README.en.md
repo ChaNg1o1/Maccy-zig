@@ -283,9 +283,23 @@ Then add or enable `MaccyZig.app`. If the checkbox is already ticked but paste
 still prompts, the app was ad-hoc signed — see
 [Code signing and Accessibility](#code-signing-and-accessibility).
 
+## Task memory and local suggestions
+
+In *Settings → Suggestions → Task memory…*, enable *Predict from my current task*. The feature is off by default and works independently of Jev without an API key. Accessibility provides field and selection context. With Screen Recording permission, opening the panel also lets Vision compare a local crop and read nearby text.
+
+When you leave a conversation, collect an error screenshot, a request ID and a link, then return to that conversation, the app can use the earlier request, source labels, matching IDs and recent actions. It considers the retained history within your active search and tab. Strong matches can move the selection. Ambiguous matches highlight up to two alternatives. You still decide whether to paste.
+
+- **Local prediction** keeps about ten minutes of window and task context in memory. Derived search features live with the corresponding history items. There is no continuous screen capture or global keystroke log.
+- **Read missing labels at copy time** is a separate opt-in. For short values missing field labels, it can examine one small area in the still-active source window. Only a unique match can supply a category. The screenshot stays local and is discarded.
+- **Learn from my choices** retains up to 4,096 events with keyed location hashes, item references, outcomes and corrections in the local `task_events` table. Turning learning off stops reads and writes. *Forget learning…* clears these examples and temporary task context while keeping clipboard items. Deleting history items removes their associated learning records. The Jev evaluation log is separate.
+- **Local integrations** accept limited hints from optional helpers for the active app. Use *Open integrations folder* to find the unpacked Chrome extension, per-user host registration script, Zed task and zsh hook. Packaging does not change your personal configuration. See the [integration guide](integrations/README.md).
+- **Let Jev compare older candidates** requires Jev and separate consent for each endpoint. With permission the request may include up to twelve candidates drawn from the retained history and short match reasons. Otherwise Jev only sees candidates from the first twelve rows. Image permissions still apply. A decisive local match saves a request.
+
+`task-self-check` uses synthetic fixtures. `task-report --limit 100` reports panel choices, clipboard writes, posted paste shortcuts and observed text insertions offline. Only short, accessible text can be verified. Direct pastes outside this panel are not tracked. After packaging, use `node scripts/test-context-integrations.mjs` to check the helper contracts.
+
 ## Jev suggestions (optional, off by default)
 
-With *Settings → Suggestions* switched on, opening the panel asks
+With *Settings → Suggestions* switched on and no decisive local match, opening the panel asks
 [TypeSafe's Jev model](https://docs.typesafe.ai/) which history entry belongs in
 the app you are about to paste into, and preselects it. Jev answers with a typed
 choice over the candidate row ids, so the answer feeds the selection directly.
@@ -304,9 +318,9 @@ name there and the credentials differ:
 
 | Service | Request URL | Model | Key |
 | --- | --- | --- | --- |
-| TypeSafe (direct) | `https://api.typesafe.ai/v1/systemone` | `jev-latest` | TypeSafe API key |
-| Vercel AI Gateway | `https://ai-gateway.vercel.sh/typesafe/v1/systemone` | `typesafe-ai/jev` | AI Gateway API key |
-| Custom endpoint | `<base URL>/v1/systemone` | `jev-latest` unless changed | whatever the upstream wants |
+| TypeSafe (direct) | `https://api.typesafe.ai/v1/systemone` | `jev-1.16.0` | TypeSafe API key |
+| Vercel AI Gateway | `https://ai-gateway.vercel.sh/typesafe/v1/systemone` | `typesafe-ai/jev-1.16.0` | AI Gateway API key |
+| Custom endpoint | `<base URL>/v1/systemone` | `jev-1.16.0` unless changed | whatever the upstream wants |
 
 - **Vercel AI Gateway** is used through its
   [TypeSafe-compatible API](https://vercel.com/docs/ai-gateway/sdks-and-apis/typesafe). No TypeSafe
@@ -324,77 +338,51 @@ name there and the credentials differ:
   TypeSafe key: the model calls are still billed by TypeSafe.
 - A custom endpoint has to be `https://`: the API key and previews of the clipboard travel to it.
 
-At `$0.042` per million input tokens and about 2k tokens per panel open, one suggestion costs about
-$0.0001.
+### Search images
 
-What it is told about each entry, and how the answer is judged, is in
-[docs/jev-context.md](docs/jev-context.md) — including the measurements behind
-the acceptance rule.
+Type text, a color, an app name, a date or a barcode type in *All* or *Images*. Try `503`, “red error”, “yesterday” or “QR code”. Apple Vision processes one image at a time in the background. Results appear as the index warms up. Text, tags and search thumbnails live in memory and are rebuilt after restart. Local search works without a key.
 
-When Jev picks something the footer shows `✦ Jev picked · 98%`, and up to two
-also-rans get a faint `✦` next to their source app. A suggestion never moves
-the selection once you have started choosing yourself, and searching re-asks
-on the narrowed list instead of giving up. When it looks
-and declines, nothing is shown — the panel just keeps its normal top-of-history
-selection. Only failures you can act on (missing key, rejected key, service
-unreachable) get a footer message.
+Open *Settings → Suggestions → Image privacy…* to choose which pictures can leave this Mac. **Both permissions default to off** and require the main Jev switch. Permissions are saved for each service, with separate settings for each custom base URL.
 
-What leaves the machine while it is on: previews of the top 12 visible entries
-(200 characters each), the app they were copied from, and the destination app,
-window title, focused field (400 characters) and the text on screen just above
-it (600 characters). Entries that look like
-credentials — `sk-…`, `ghp_…`, `AKIA…`, PEM blocks, `password = …`, JWTs — are
-dropped from the candidate set and never sent, and a focused field holding one
-is not echoed back. A pick is shown only when it beats the explicit "none of
-these" option and is clearly ahead of the runner-up; otherwise nothing moves.
+| Permission | When | Additional data sent to the selected service |
+| --- | --- | --- |
+| Clipboard images and image searches | Paste suggestion | Up to 3 screened thumbnails from the candidate list |
+| Clipboard images and image searches | 350 ms after typing stops in *Images* | The search and up to 8 shortlisted thumbnails. Search requests omit the paste destination. |
+| Screen around the paste target | Paste suggestion with Accessibility and Screen Recording access | One crop of the destination app near the insertion point |
 
-The destination is always described twice: by Accessibility (what the app says
-about the field) and by the screen (what you are looking at, in any app
-whatever it is built with). For the second, Jev reads a box of the window just
-above where the paste will land — caret, else the focused field, else the
-pointer — through ScreenCaptureKit and Vision: about 200ms, started while the
-panel is already waiting for rows, and only the lines nearest the paste are
-recognised and sent (600 characters at most, credential-shaped lines dropped).
-That needs Screen Recording, granted from *Settings → Shortcuts & Permissions*
-next to the Accessibility one.
-`maccy-zig ocr-check` times the path on your own machine. *Actions… → Log Jev
-Decisions* opens a live inspector window showing the last screen capture and,
-under it, every suggestion's destination context, the option sentences sent, the
-probabilities that came back, the accept/reject verdict and the stage timings.
-It stays open across launches while tracing is on, and writes nothing to disk. While it is
-on it also traces where each mouse-down in the app's own windows landed (window, view, whether the
-app was active), which is what a "this button does nothing" report needs; with tracing off no
-mouse monitor exists.
+For visual search, choose *Images* and try “terminal screenshot on a dark background” or “last week’s architecture diagram”. Jev rates each shortlisted image. Exact local matches come first. Local results remain available when the service is unavailable. Changing tabs or editing the query cancels the previous request.
 
-Each candidate also says where it was copied from (window title and page or
-file, read at copy time while Jev is on), whether it was just pasted here, and
-whether it was gathered alongside something that was. Every paste leaves an
-evaluation sample; `maccy-zig jev-eval`, run from inside the app bundle, replays
-them against the current prompt and reports precision and wrong-row yanks, and
-`maccy-zig jev-context` prints what Jev is told about the focused field.
+**Privacy and costs.** The app skips uploads when a scan fails or detects a barcode or credential pattern in a picture. Barcode and QR searches stay local. Text detection can miss personal information. Even thumbnails can contain legible details. [Image inputs](https://docs.typesafe.ai/images) are experimental and count toward [input token charges](https://docs.typesafe.ai/models). Custom gateways must support images and pass the opt-in header through. *Save & Check* validates the key using text only.
 
-Check the redaction and confidence logic offline:
+### Recommendations and evaluation
+
+Jev receives up to 12 text previews of 200 characters each, their source and reuse signals, and the destination app and field context. Screen Recording lets Vision recognize nearby text locally. Up to 600 characters may be sent even when screen image sharing is off. Recognized secure fields and credential-bearing fields suppress suggestions. Credential-like entries and OCR lines are filtered out.
+
+A request with pictures asks for both a text choice and a visual choice. A confident visual answer can preselect a row, marked *Jev visual pick*. The text answer serves as a baseline. An uncertain answer leaves the selection alone. A manual selection takes precedence. When a gateway rejects images, the app can retry once with text at the same endpoint within the original deadline.
+
+*Actions… → Log Jev Decisions* shows the last capture, context, probabilities and timings in memory. The inspector can expose private information on screen. Separately, the local SQLite evaluation log keeps up to 2,000 samples from pastes, including text context, previews, decisions and metrics. Samples contain no image attachments or Base64. Clearing history also clears samples.
+
+- `maccy-zig jev-report --limit 100` compares paired text and visual decisions offline, including agreement, wrong moves, latency and token usage.
+- `maccy-zig jev-eval --limit 50` sends the **text** samples to the current service and incurs a charge per replay. Use the binary inside the app bundle.
+- `maccy-zig jev-context` prints the focused field’s text context. `maccy-zig ocr-check` measures screen reading. See [Jev context](docs/jev-context.md) for details.
+
+These offline checks use synthetic data. The image check covers Vision, privacy filtering, thumbnail sizing, SQLite recall and ranking. The UI check builds offscreen windows in both languages and exercises the image consent controls without saving changes. Set `MZ_UI_SNAPSHOT_DIR` to render the windows to PNG files.
 
 ```sh
+./zig-out/bin/maccy-zig task-self-check
 ./zig-out/bin/maccy-zig jev-self-check
-```
-
-Check that every control in the app's windows can actually be reached by a
-click. It builds the real Settings window and panel off screen, in both
-languages, and hit-tests points across each control the way AppKit does — no
-window is shown and nothing is clicked. `MZ_UI_SNAPSHOT_DIR=<dir>` also renders
-each window to a PNG there:
-
-```sh
+./zig-out/bin/maccy-zig image-self-check
 ./zig-out/bin/maccy-zig ui-self-check
 ```
+
+On Apple silicon, use the native build. Forcing Rosetta can prevent Vision’s accurate text recognizer from loading. Colors and barcode types remain searchable locally, and failed scans block image uploads.
 
 ## Shipping Checklist
 
 Before publishing a release on GitHub:
 
 - Run `zig build test`.
-- Run `./zig-out/bin/maccy-zig jev-self-check` and `./zig-out/bin/maccy-zig ui-self-check`.
+- Run the Jev, image and UI checks above.
 - Run `./scripts/smoke-package.sh`.
 - Run `./scripts/smoke-bundle-launch.sh`.
 - Verify the packaged app on a clean macOS account or machine.

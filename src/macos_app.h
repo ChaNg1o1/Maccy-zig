@@ -17,6 +17,9 @@ typedef struct MZAppRow {
   int pinned;
   int has_image;
   int copy_count;
+  const char *content_hash;
+  int64_t content_bytes;
+  int needs_image_match;
   /// Where the entry was copied from -- window title and, when the app
   /// exposes one, the page or file -- or "" when unknown.
   const char *source_context;
@@ -41,12 +44,13 @@ typedef enum MZAppAction {
   MZ_APP_ACTION_REVEAL = 8,
 } MZAppAction;
 
-typedef void (*MZAppActionCallback)(MZAppAction action, int64_t row_id, int target_pid);
+typedef void (*MZAppActionCallback)(MZAppAction action, int64_t row_id, int target_pid,
+                                    const char *expected_hash, int64_t token);
 
 typedef struct MZAppCallbacks {
   void (*on_toggle)(void);
   void (*on_poll)(void);
-  void (*on_search)(const char *query);
+  void (*on_search)(const char *query, uint64_t request);
   void (*on_select)(int64_t id, int paste, int target_pid);
   void (*on_clear)(int all);
   void (*on_quit)(void);
@@ -65,10 +69,11 @@ void mz_app_set_action_callback(MZAppActionCallback callback);
 void mz_app_toggle(void);
 void mz_app_show(void);
 void mz_app_hide(void);
-void mz_app_set_rows(const MZAppRow *rows, size_t count);
+void mz_app_refresh_failed(uint64_t request);
+void mz_app_set_rows(const MZAppRow *rows, size_t count, const char *query, uint64_t request);
 void mz_app_set_status_text(const char *text);
 void mz_app_reveal_target(const char *target);
-const unsigned char *mz_app_copy_image_preview(int64_t row_id, size_t *len_out);
+const unsigned char *mz_app_copy_image_preview(int64_t row_id, const char *hash, size_t *len_out);
 void mz_app_free_buffer(const unsigned char *buffer, size_t len);
 
 /// Sequence facts about one entry relative to the app being pasted into.
@@ -89,6 +94,29 @@ void mz_app_record_paste(int64_t row_id, const char *dest_bundle_id, int was_sug
 /// Fill `out` (length `count`) with the sequence facts for each id in `ids`
 /// relative to `dest_bundle_id`. Must run on the db queue.
 void mz_app_paste_signals(const char *dest_bundle_id, const int64_t *ids, size_t count, MZPasteSignals *out);
+
+// Context keys are opaque, device-local identifiers. No field text, URLs
+// or selected content cross the persistence boundary.
+typedef struct MZTaskEvent {
+  int64_t token, item, previous, rejected, stamp;
+  int64_t app, site, page, field;
+  int32_t shape, stage, manual, rank;
+} MZTaskEvent;
+
+enum {
+  MZ_TASK_CHOSEN = 0,
+  MZ_TASK_WRITTEN = 1,
+  MZ_TASK_POSTED = 2,
+  MZ_TASK_OBSERVED = 3,
+  MZ_TASK_COPY = 4,
+  MZ_TASK_MAX_EVENTS = 4096,
+};
+
+int mz_task_save(const MZTaskEvent *event, const char *hash);
+int mz_task_advance(int64_t token, int stage);
+int mz_task_load(MZTaskEvent *events, size_t capacity);
+int mz_task_forget(void);
+int mz_task_enabled(void);
 
 /// Drop all cached preview thumbnails. Must be called after history rows are
 /// deleted because SQLite reuses INTEGER PRIMARY KEY values, so a stale cache

@@ -15,6 +15,7 @@
 /// run at launch with the exact languages production uses. Returns
 /// immediately; the work happens on a utility queue.
 void mz_ocr_prewarm(void);
+NSArray<NSString *> *mz_ocr_languages(void);
 
 /// Whether the user has granted Screen Recording. Does not prompt.
 BOOL mz_ocr_permitted(void);
@@ -28,6 +29,10 @@ void mz_ocr_request_permission(void);
 /// mz_jev_capture_focus first. Cancels any capture already running. Cheap to
 /// call: everything past the first few microseconds is on background queues.
 void mz_ocr_begin(pid_t pid);
+
+/// An independent, local-only read. The callback returns a short adjacent label.
+void mz_ocr_copy_label(pid_t pid, NSInteger change, CGRect selection, NSString *value, void (^done)(NSString *));
+BOOL mz_ocr_label_check(CGImageRef image);
 
 /// The part of `window` that mz_ocr_begin reads, given what is known about
 /// where the paste lands. All rectangles in global top-left coordinates.
@@ -45,10 +50,16 @@ NSString *mz_ocr_latest(void);
 /// its text or nil. Returns at once when no capture is in flight. Never call it
 /// on the main thread.
 NSString *mz_ocr_await(NSTimeInterval seconds);
+NSString *mz_ocr_await_frame(pid_t pid, NSTimeInterval seconds, NSData **jpeg);
+@class VNFeaturePrintObservation;
+VNFeaturePrintObservation *mz_ocr_print_for_pid(pid_t pid);
+BOOL mz_ocr_state_self_check(void);
+BOOL mz_ocr_check_image(CGImageRef image, BOOL sensitive);
 
 /// The most recent captured frame while tracing is on, or NULL. Caller owns
 /// the returned image.
 CGImageRef mz_ocr_copy_last_capture(void);
+void mz_ocr_clear_debug_capture(void);
 
 /// Drop any pending capture and its result.
 void mz_ocr_cancel(void);

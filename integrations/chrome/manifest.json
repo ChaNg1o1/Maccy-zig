@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "MaccyZig · Local task hints",
+  "description": "Allow the current tab to supply field labels to MaccyZig. Never reads form values.",
+  "version": "1.0.0",
+  "permissions": ["activeTab", "scripting", "nativeMessaging"],
+  "action": { "default_title": "Enable or stop MaccyZig hints on this page" },
+  "background": { "service_worker": "background.js" }
+}

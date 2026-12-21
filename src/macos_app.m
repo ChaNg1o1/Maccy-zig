@@ -3,6 +3,8 @@
 #import "macos_paste.h"
 #import "macos_jev.h"
 #import "macos_ocr.h"
+#import "macos_images.h"
+#import "macos_intent.h"
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <mach/mach_time.h>
@@ -11,7 +13,7 @@
 // Serial queue for every Zig callback that touches SQLite. Keeps multi-MB
 // capture work (snapshot copy + SHA-256 + insert) and cascading DELETEs off
 // the main thread, and serializes all database access on one queue.
-static dispatch_queue_t mz_db_queue(void) {
+dispatch_queue_t mz_db_queue(void) {
   static dispatch_queue_t queue;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
@@ -24,6 +26,19 @@ static dispatch_queue_t mz_db_queue(void) {
     queue = dispatch_queue_create("io.github.chang1o1.MaccyZig.db", attr);
   });
   return queue;
+}
+
+NSData *mz_app_image_data(int64_t row_id, NSString *hash) {
+  if (!hash.length) return nil;
+  __block const unsigned char *bytes = NULL;
+  __block size_t len = 0;
+  dispatch_sync(mz_db_queue(), ^{
+    bytes = mz_app_copy_image_preview(row_id, hash.UTF8String, &len);
+  });
+  if (!bytes || !len) return nil;
+  return [[NSData alloc] initWithBytesNoCopy:(void *)bytes length:len deallocator:^(void *ptr, NSUInteger size) {
+    mz_app_free_buffer(ptr, size);
+  }];
 }
 
 typedef NS_ENUM(NSInteger, MZFilterMode) {
@@ -210,16 +225,12 @@ static NSString *mz_t(NSString *en) {
       @"The keychain refused to store the key": @"钥匙串拒绝保存该 API key",
       @"Add an API key to start getting suggestions.": @"填写 API key 后即可开始获得推荐。",
       @"Off — nothing leaves this Mac.": @"已关闭 — 没有任何内容离开这台 Mac。",
-      @"On — sends previews, the field and the screen around it. Never credentials.":
-        @"已开启 — 会发送预览、输入框及其周围的屏幕文字；凭证永不发送。",
       @"Jev timed out": @"Jev 响应超时",
       @"Log Jev Decisions": @"查看 Jev 判断过程",
       @"Jev Inspector": @"Jev 判断过程",
       @"Nothing traced yet. Open the clipboard panel over another app.":
         @"还没有记录。在其他应用上唤出剪贴板面板即可。",
       @"Last screen read: %.0f×%.0f px": @"最近一次屏幕读取：%.0f×%.0f 像素",
-      @"No screen read yet — apps that report a text field never need one.":
-        @"还没有屏幕读取 —— 能提供输入框信息的应用不需要。",
       @"Allow Screen Reading…": @"开启屏幕读取…",
       // Edit menu — never shown (LSUIElement), but VoiceOver reads the titles.
       @"Edit": @"编辑",
@@ -247,9 +258,6 @@ static NSString *mz_t(NSString *en) {
         @"请在「隐私与安全性 → 屏幕录制」中勾选 MaccyZig，然后退出并重新打开 MaccyZig。"
         @"之后每次打开面板时，Jev 会读取你粘贴位置正上方的那一块窗口内容，不会读取整个屏幕。",
       @"Suggest what to paste (Jev)": @"用 Jev 推荐要粘贴的内容",
-      @"Sends item previews, the focused field and the text on screen around it to the Jev service "
-       "chosen in Settings. Off by default.":
-        @"会把条目预览、当前输入框及其周围的屏幕文字发送给设置里选定的 Jev 服务，默认关闭。",
       @"Jev is unreachable": @"Jev 无法连接",
       @"Jev is rate limited": @"Jev 请求过于频繁",
       @"Jev rejected the API key": @"Jev 拒绝了该 API key",
@@ -264,7 +272,7 @@ static NSString *mz_t(NSString *en) {
       @"Copied Data": @"已复制数据",
     };
   });
-  NSString *v = zh[en];
+  NSString *v = zh[en] ?: mz_image_strings()[@"zh"][en];
   return v ?: en;
 }
 
@@ -818,18 +826,17 @@ static NSView *mz_focused_view(NSWindow *window) {
 }
 @end
 
-@interface MZRow : NSObject
-@property(nonatomic) int64_t rowID;
-@property(nonatomic, copy) NSString *title;
+@interface MZRow : MZHistoryEntry
 @property(nonatomic, copy) NSString *subtitle;
-@property(nonatomic, copy) NSString *app;
-@property(nonatomic) int64_t copiedAt;
 @property(nonatomic) int64_t pinOrder;
-@property(nonatomic) NSInteger contentKind;
-@property(nonatomic) BOOL pinned;
 @property(nonatomic) BOOL hasImage;
-@property(nonatomic) NSInteger copyCount;
-@property(nonatomic, copy) NSString *sourceContext;
+@property(nonatomic, copy) NSString *imageHash;
+@property(nonatomic) BOOL needsImageMatch;
+@property(nonatomic) NSInteger imageScore;
+@property(nonatomic) double visualMatch;
+@property(nonatomic, copy) NSString *searchTitle;
+@property(nonatomic, copy) NSString *taskReason;
+@property(nonatomic) BOOL taskPicked;
 // Jev rated this entry plausible but did not pick it. Marked, never
 // auto-selected -- a second highlight would just be a second selection.
 @property(nonatomic) BOOL jevRunnerUp;
@@ -840,6 +847,10 @@ static NSView *mz_focused_view(NSWindow *window) {
 @property(nonatomic) double jevConfidence;
 @end
 @implementation MZRow
+- (double)searchRank {
+  if (self.imageScore >= 100) return self.imageScore;
+  return self.visualMatch >= 0.5 ? 90 + self.visualMatch : MIN(89, self.imageScore);
+}
 @end
 
 @interface MZRowActionButton : NSButton
@@ -1076,8 +1087,8 @@ static const NSTimeInterval kMZTextPreviewHoverDelay = 0.45;
 // LRU keyed by row id so we don't re-read from SQLite + redecode on every mouse
 // move. NSCache auto-evicts under memory pressure, so we don't need a manual
 // invalidation hook when rows are removed from history.
-static NSCache<NSNumber *, NSImage *> *mz_preview_cache(void) {
-  static NSCache<NSNumber *, NSImage *> *cache = nil;
+static NSCache<NSString *, NSImage *> *mz_preview_cache(void) {
+  static NSCache<NSString *, NSImage *> *cache = nil;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
     cache = [NSCache new];
@@ -1090,36 +1101,11 @@ static NSCache<NSNumber *, NSImage *> *mz_preview_cache(void) {
 }
 
 - (NSViewController *)buildImagePreviewControllerForRow:(MZRow *)row {
-  NSNumber *cacheKey = @(row.rowID);
+  NSString *cacheKey = row.imageHash;
+  if (!cacheKey.length) return nil;
   NSImage *image = [mz_preview_cache() objectForKey:cacheKey];
   if (image == nil) {
-    // Database reads are serialized on the db queue; hop over synchronously
-    // so this hover path can't interleave with a capture in progress.
-    __block const unsigned char *bytes = NULL;
-    __block size_t len = 0;
-    dispatch_sync(mz_db_queue(), ^{
-      bytes = mz_app_copy_image_preview(row.rowID, &len);
-    });
-    if (bytes == NULL || len == 0) return nil;
-
-    // Decode straight to a popover-sized bitmap: NSImage initWithData would
-    // defer a full-resolution decode of a multi-MB screenshot to first draw,
-    // which is the visible lag between hover and preview.
-    NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:len freeWhenDone:NO];
-    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
-    CGImageRef thumb = NULL;
-    if (source != NULL) {
-      NSDictionary *options = @{
-        (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
-        (__bridge id)kCGImageSourceCreateThumbnailWithTransform: @YES,
-        (__bridge id)kCGImageSourceShouldCacheImmediately: @YES,
-        // 2x the popover's 360pt max edge, for Retina.
-        (__bridge id)kCGImageSourceThumbnailMaxPixelSize: @720,
-      };
-      thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
-      CFRelease(source);
-    }
-    mz_app_free_buffer(bytes, len);
+    CGImageRef thumb = mz_image_thumbnail(mz_app_image_data(row.rowID, row.imageHash), 720);
     if (thumb == NULL) return nil;
     size_t px_w = CGImageGetWidth(thumb);
     size_t px_h = CGImageGetHeight(thumb);
@@ -1369,10 +1355,15 @@ static NSCache<NSNumber *, NSImage *> *mz_preview_cache(void) {
             revealEnabled:(BOOL)revealEnabled {
   self.objectValue = row;
   self.interactionTarget = target;
-  self.titleLabel.stringValue = row.title ?: @"";
+  NSString *title = row.searchTitle ?: row.title;
+  self.titleLabel.stringValue = title.length ? title : (row.hasImage ? mz_t(@"Image") : @"");
   NSString *subtitle = mz_subtitle_for_row(row);
-  if (row.jevPicked) {
+  if (row.visualMatch >= 0.5) {
+    subtitle = [NSString stringWithFormat:@"✦ %@ · %.0f%% · %@", mz_t(@"Visual match"), row.visualMatch * 100, subtitle];
+  } else if (row.jevPicked) {
     subtitle = [NSString stringWithFormat:@"✦ %@ · %.0f%% · %@", mz_t(@"Jev picked"), row.jevConfidence * 100.0, subtitle];
+  } else if (row.taskReason.length) {
+    subtitle = [NSString stringWithFormat:@"✦ %@ · %@", mz_t(row.taskReason), subtitle];
   } else if (row.jevRunnerUp) {
     subtitle = [@"✦ " stringByAppendingString:subtitle];
   }
@@ -1391,15 +1382,17 @@ static NSCache<NSNumber *, NSImage *> *mz_preview_cache(void) {
   self.rowButton.target = target;
   self.rowButton.action = @selector(selectRowFromButton:);
   self.rowButton.rowID = row.rowID;
-  NSString *select_label = row.title.length > 0
-      ? [NSString stringWithFormat:@"%@: %@", mz_t(@"Select"), row.title]
+  NSString *select_label = self.titleLabel.stringValue.length > 0
+      ? [NSString stringWithFormat:@"%@: %@", mz_t(@"Select"), self.titleLabel.stringValue]
       : mz_t(@"Select");
   self.rowButton.accessibilityLabel = select_label;
-  self.rowButton.accessibilityHelp = mz_t(@"Press Return to paste");
+  self.rowButton.accessibilityHelp = row.taskReason.length
+      ? [NSString stringWithFormat:@"%@. %@", mz_t(row.taskReason), mz_t(@"Press Return to paste")]
+      : mz_t(@"Press Return to paste");
 
   [self applySelectedAppearance:selected];
   self.dividerView.hidden = NO;
-  self.subtitleLabel.textColor = row.jevPicked ? mz_primary_orange_shadow() : mz_text_secondary();
+  self.subtitleLabel.textColor = row.jevPicked || row.taskPicked ? mz_primary_orange_shadow() : mz_text_secondary();
   self.timeLabel.textColor = mz_text_secondary();
   BOOL preview_was_enabled = self.previewEnabled;
   // Every row is hover-previewable: image rows show the decoded thumbnail,
@@ -1426,7 +1419,7 @@ static NSCache<NSNumber *, NSImage *> *mz_preview_cache(void) {
   MZRow *row = [self.objectValue isKindOfClass:[MZRow class]] ? self.objectValue : nil;
   // Jev's pick keeps its accent whether or not it is still the selected row:
   // arrowing away should not erase the suggestion the user is weighing.
-  BOOL picked = row.jevPicked;
+  BOOL picked = row.jevPicked || row.taskPicked;
   NSColor *fill_color = picked ? [mz_primary_orange() colorWithAlphaComponent:selected ? 0.16 : 0.07]
                                : (selected ? mz_selected_fill() : NSColor.clearColor);
   NSColor *border_color = picked ? [mz_primary_orange_shadow() colorWithAlphaComponent:selected ? 0.95 : 0.45]
@@ -1713,6 +1706,20 @@ static const CGFloat kMZPanelMinHeight = 460.0;
 // Bumped for every suggestion attempt so a late database hop can tell it
 // has been superseded.
 @property(nonatomic) NSUInteger jevRequestGeneration;
+@property(nonatomic) NSTimeInterval jevStarted;
+@property(nonatomic, strong) MZIntentPlan *taskPlan;
+@property(nonatomic, strong) MZIntentPlan *taskDestination;
+@property(nonatomic) int64_t localPick;
+@property(nonatomic, strong) MZChamferedButton *settingsTaskButton;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, MZImageInfo *> *imageIndex;
+@property(nonatomic, strong) MZImageQuery *imageQuery;
+@property(nonatomic, copy) NSString *loadedQuery;
+@property(nonatomic) BOOL indexingImage;
+@property(nonatomic) uint64_t pendingRefresh;
+@property(nonatomic) BOOL waitingForImages;
+@property(nonatomic) NSTimeInterval lastImageRefresh;
+@property(nonatomic, copy) NSDictionary<NSNumber *, NSNumber *> *imageScores;
+@property(nonatomic, strong) MZChamferedButton *settingsImagePrivacy;
 // Set as soon as the user moves the selection, types, or clicks. A
 // suggestion that lands afterwards must not yank what they chose.
 @property(nonatomic) BOOL userDroveSelection;
@@ -1802,14 +1809,17 @@ static void mz_app_log_paste(MZAppController *controller, MZAppAction action, in
   });
 }
 
-static void mz_app_dispatch_action(MZAppController *controller, MZAppAction action, int64_t rowID) {
+static void mz_app_dispatch_action(MZAppController *controller, MZAppAction action, int64_t rowID, int64_t token) {
   int target_pid = mz_app_target_pid_for_action(controller, action);
-  mz_app_log_paste(controller, action, rowID);
   // All action callbacks touch SQLite on the Zig side — run them on the db
   // queue so clears and writes never block the UI thread.
   if (controller.actionCallback != NULL) {
     MZAppActionCallback callback = controller.actionCallback;
-    dispatch_async(mz_db_queue(), ^{ callback(action, rowID, target_pid); });
+    NSInteger index = [controller indexOfRowID:rowID inRows:controller.rows];
+    NSString *hash = index == NSNotFound ? nil : controller.rows[index].contentHash;
+    if (index == NSNotFound && (action == MZ_APP_ACTION_COPY || action == MZ_APP_ACTION_PASTE ||
+                                action == MZ_APP_ACTION_PASTE_PLAIN)) return;
+    dispatch_async(mz_db_queue(), ^{ callback(action, rowID, target_pid, hash.UTF8String, token); });
     return;
   }
 
@@ -1848,6 +1858,8 @@ static void mz_app_dispatch_action(MZAppController *controller, MZAppAction acti
     _callbacks = callbacks;
     _actionCallback = gActionCallback;
     _allRows = [NSMutableArray array];
+    _imageIndex = [NSMutableDictionary dictionary];
+    _loadedQuery = @"";
     _rows = [NSMutableArray array];
     _itemViews = [NSMutableArray array];
     _reusableItemViews = [NSMutableArray array];
@@ -1952,7 +1964,7 @@ static void mz_install_edit_menu(void) {
   [self syncClickTrace];
   // ~12s of model loading, once, on a utility queue. Starting it here means
   // the first panel that needs to read the screen does not pay for it.
-  if (mz_jev_enabled()) mz_ocr_prewarm();
+  if (mz_jev_enabled() || mz_task_enabled()) mz_ocr_prewarm();
   // Tracing is a mode you leave on while chasing something, so bring its
   // window back rather than making the user find the menu item again.
   if (mz_jev_debug()) {
@@ -1992,6 +2004,8 @@ static void mz_install_edit_menu(void) {
                                                      selector:@selector(workspaceDidActivateApp:)
                                                          name:NSWorkspaceDidActivateApplicationNotification
                                                        object:nil];
+  mz_task_change_owner(nil, NSWorkspace.sharedWorkspace.frontmostApplication);
+  mz_task_listen(mz_task_bridge_enabled());
   [self show];
 }
 
@@ -2012,7 +2026,19 @@ static void mz_install_edit_menu(void) {
   NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
   if (app == nil) return;
   if (app.processIdentifier == NSRunningApplication.currentApplication.processIdentifier) return;
+  if (mz_task_enabled()) {
+    mz_task_change_owner(self.previousFrontmostApp, app);
+    [[MZIntent shared] activate:app];
+    [self pollTimer:nil];
+  }
+  if (app.processIdentifier != self.previousFrontmostApp.processIdentifier) {
+    [self endJevSession];
+  }
   self.previousFrontmostApp = app;
+}
+
+- (void)applicationDidResignActive:(NSNotification *)notification {
+  if (!self.windowPinned) [self endJevSession];
 }
 
 - (void)pollTimer:(NSTimer *)timer {
@@ -2323,15 +2349,13 @@ static void mz_install_edit_menu(void) {
   settings_item.keyEquivalentModifierMask = NSEventModifierFlagCommand;
   [self.actionsMenu addItem:settings_item];
 
-  // Jev lives in the Actions menu rather than the Settings window because the
-  // Settings layout is fixed-coordinate; a checkbox here costs no relayout.
+  // This item mirrors the master switch in Settings.
   NSMenuItem *jev_item = [[NSMenuItem alloc] initWithTitle:mz_t(@"Suggest what to paste (Jev)")
                                                     action:@selector(toggleJevSuggestions:)
                                              keyEquivalent:@""];
   jev_item.target = self;
   jev_item.image = mz_menu_symbol_image(@"sparkles");
-  jev_item.toolTip = mz_t(@"Sends item previews, the focused field and the text on screen around it "
-                           "to the Jev service chosen in Settings. Off by default.");
+  jev_item.toolTip = mz_t(@"Share previews and paste context with Jev. Control images separately in Settings.");
   jev_item.state = mz_jev_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
   self.jevMenuItem = jev_item;
   [self.actionsMenu addItem:jev_item];
@@ -2510,7 +2534,7 @@ static void mz_install_edit_menu(void) {
   return button;
 }
 
-- (NSButton *)filterButtonWithTitle:(NSString *)title tag:(NSInteger)tag {
+- (MZChamferedButton *)filterButtonWithTitle:(NSString *)title tag:(NSInteger)tag {
   MZChamferedButton *button = [[MZChamferedButton alloc] initWithFrame:NSZeroRect];
   button.title = title;
   button.tag = tag;
@@ -2556,6 +2580,8 @@ static void mz_install_edit_menu(void) {
 }
 
 - (void)show {
+  [self endJevSession];
+  self.jevStarted = NSProcessInfo.processInfo.systemUptime;
   // Open on the display the user is working on (the one holding the mouse),
   // not whichever screen owns the key window.
   NSPoint mouse = NSEvent.mouseLocation;
@@ -2581,17 +2607,21 @@ static void mz_install_edit_menu(void) {
   // Chromium-based apps (browsers, Electron) report their real focused field
   // only while active, and "the whole web page" an instant later. Called on
   // every show, so an element held from an earlier one is never reused.
-  mz_jev_capture_focus(mz_jev_enabled() && self.previousFrontmostApp != nil
+  MZIntentPlan *early = nil;
+  if (mz_task_enabled()) {
+    mz_task_change_owner(self.previousFrontmostApp, current);
+    [[MZIntent shared] pause];
+    [self pollTimer:nil];
+  }
+  mz_jev_capture_focus((mz_jev_enabled() || mz_task_enabled()) && self.previousFrontmostApp != nil
                            ? self.previousFrontmostApp.processIdentifier : 0);
+
+  if (mz_task_enabled()) early = [[MZIntent shared] preparedFor:self.previousFrontmostApp.processIdentifier];
 
   // Reset interaction state every time the panel is summoned. Users expect a
   // fresh "top of history, ready to type" view -- not whatever row/search was
   // left over from the previous session.
-  if (self.searchField.stringValue.length > 0) {
-    self.searchField.stringValue = @"";
-    void (*search)(const char *) = self.callbacks.on_search;
-    if (search != NULL) dispatch_async(mz_db_queue(), ^{ search(""); });
-  }
+  self.searchField.stringValue = @"";
   [self updateSearchChrome];
   // Force a visual refresh of the selection even if the controller already had
   // row 0 marked selected (selectRowAtIndex early-returns when nothing changes).
@@ -2624,45 +2654,53 @@ static void mz_install_edit_menu(void) {
     [self.listScrollView reflectScrolledClipView:clipView];
   }
 
-  void (*toggle)(void) = self.callbacks.on_toggle;
-  if (toggle != NULL) {
-    dispatch_async(mz_db_queue(), ^{ toggle(); });
-  }
+  if (early && !self.loadedQuery.length && self.filterMode == MZFilterModeAll) [self applyTaskPlan:early];
 
-  // Reading the screen takes ~200ms, and we are about to spend 200ms waiting
-  // for rows anyway, so starting it here costs next to nothing on the clock.
-  if (mz_jev_enabled() && self.previousFrontmostApp != nil) {
+  // Ask for the current snapshot, including when reopening after a query.
+  void (*search)(const char *, uint64_t) = self.callbacks.on_search;
+  uint64_t request = search ? self.jevRequestGeneration : 0;
+  self.pendingRefresh = request;
+  void (*toggle)(void) = self.callbacks.on_toggle;
+  dispatch_async(mz_db_queue(), ^{
+    if (search) search("", request);
+    else if (toggle) toggle();
+  });
+  if ((mz_jev_enabled() || (mz_task_enabled() && AXIsProcessTrusted())) && self.previousFrontmostApp != nil) {
     mz_ocr_begin(self.previousFrontmostApp.processIdentifier);
   }
+}
 
-  // The refresh above lands through mz_app_set_rows a few milliseconds from
-  // now; asking Jev before that would hand it the previous snapshot.
-  // ponytail: fixed delay, move to a set_rows hook if a slow db makes it miss.
+- (void)endJevSession {
+  [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(dispatchPendingSearch:) object:nil];
+  self.pendingRefresh = 0;
+  self.taskDestination = nil;
+  self.filterChangeGeneration++;
   [self clearJevSuggestion];
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
-                 dispatch_get_main_queue(), ^{
-    if (self.panel.isVisible) [self requestJevSuggestion];
-  });
+  mz_ocr_cancel();
+  mz_jev_capture_focus(0);
 }
 
 - (void)hide {
-  [self clearJevSuggestion];
+  [self endJevSession];
   [self.panel orderOut:nil];
   [self restorePreviousFrontmostApp];
 }
 
-// Jev's answer is about the empty destination field, so it stops being
-// relevant the moment the user narrows the list themselves.
+// A new query invalidates the old selection, not the destination snapshot.
 - (void)clearJevSuggestion {
   mz_jev_cancel();
-  mz_ocr_cancel();
+  self.imageScores = nil;
+  self.waitingForImages = NO;
   self.jevRequestGeneration += 1;
   // The pick wears an accent of its own now, so it counts as a mark to clear.
-  BOOL had_marks = self.jevRunnerUpRowIDs.count > 0 || self.jevSuggestedRowID != 0;
+  BOOL had_marks = self.jevRunnerUpRowIDs.count > 0 || self.jevSuggestedRowID != 0 || self.taskPlan != nil;
+  self.taskPlan = nil;
+  self.localPick = 0;
   self.jevSuggestedRowID = 0;
   self.jevSuggestedConfidence = 0.0;
   self.jevRunnerUpRowIDs = nil;
   self.jevBadge.stringValue = @"";
+  self.jevBadge.toolTip = nil;
   self.jevBadge.hidden = YES;
   if (had_marks) [self applyJevRunnerUpMarks];
 }
@@ -2679,6 +2717,10 @@ static void mz_install_edit_menu(void) {
     row.jevRunnerUp = [self.jevRunnerUpRowIDs containsObject:@(row.rowID)];
     row.jevPicked = self.jevSuggestedRowID != 0 && row.rowID == self.jevSuggestedRowID;
     row.jevConfidence = row.jevPicked ? self.jevSuggestedConfidence : 0.0;
+    NSNumber *key = @(row.rowID);
+    row.taskPicked = self.localPick > 0 && self.localPick == row.rowID;
+    row.taskReason = self.jevSuggestedRowID == 0 && (row.taskPicked || [self.taskPlan.marks containsObject:key])
+        ? self.taskPlan.reasons[key] : nil;
   }
 }
 
@@ -2688,19 +2730,202 @@ static void mz_install_edit_menu(void) {
   [self reloadItemViews];
 }
 
+static void mz_score_image(MZRow *row, MZImageQuery *query, MZImageInfo *info) {
+  if (!query || !row.imageHash.length) return;
+  NSString *source = [NSString stringWithFormat:@"%@ %@", row.app, row.sourceContext];
+  row.imageScore = row.needsImageMatch ? [query score:info source:source] : 120;
+  if ([row.title isEqual:@"[image]"]) row.searchTitle = info.firstLine ?: @"";
+}
+
+- (void)indexNextImage {
+  if (self.indexingImage || !self.callbacks.on_search) return;
+  BOOL searching = self.panel.isVisible && self.imageQuery &&
+      (self.filterMode == MZFilterModeImages || self.filterMode == MZFilterModeAll ||
+       self.filterMode == MZFilterModeFavorites);
+  if (!searching && !mz_task_enabled() && !(mz_jev_enabled() && mz_jev_clipboard_images())) return;
+  // One image at a time. Never hold the SQLite queue while Vision is running.
+  for (MZRow *row in self.allRows) {
+    NSString *hash = row.imageHash;
+    if (!hash.length || self.imageIndex[hash]) continue;
+    if (searching && ![self.imageQuery includesDate:row.copiedAt]) continue;
+    self.indexingImage = YES;
+    int64_t rowID = row.rowID;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      @autoreleasepool {
+        MZImageInfo *info = [MZImageInfo analyze:mz_app_image_data(rowID, hash)];
+        dispatch_async(dispatch_get_main_queue(), ^{
+          self.indexingImage = NO;
+          NSInteger index = [self indexOfRowID:rowID inRows:self.allRows];
+          if (index != NSNotFound && [self.allRows[index].imageHash isEqual:hash]) {
+            @synchronized (self.imageIndex) { self.imageIndex[hash] = info; }
+            mz_score_image(self.allRows[index], self.imageQuery, info);
+          }
+          [self indexNextImage];
+          NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+          if (!self.panel.isVisible || !self.imageQuery || ![self.loadedQuery isEqual:self.searchField.stringValue]) return;
+          if (self.indexingImage && now - self.lastImageRefresh < 0.25) return;
+          self.lastImageRefresh = now;
+          if (self.waitingForImages) [self searchImagesForGeneration:self.jevRequestGeneration];
+          [self applyCurrentFilterPreservingSelection:self.filterMode == MZFilterModeImages && !self.userDroveSelection
+              ? 0 : self.selectedItem.rowID];
+        });
+      }
+    });
+    return;
+  }
+}
+
+- (void)showImageSearchStatus:(NSString *)message {
+  self.jevBadge.stringValue = mz_t(message);
+  self.jevBadge.toolTip = self.jevBadge.stringValue;
+  self.jevBadge.hidden = NO;
+  self.jevBadge.textColor = mz_text_secondary();
+}
+
+- (void)searchImagesForGeneration:(NSUInteger)generation {
+  if (generation != self.jevRequestGeneration || !self.panel.isVisible || self.userDroveSelection) return;
+  self.waitingForImages = NO;
+  if (!mz_jev_enabled() || !mz_jev_clipboard_images() || self.imageQuery.barcodeSearch ||
+      mz_jev_looks_like_secret(self.loadedQuery)) {
+    [self showImageSearchStatus:@"Local image results"];
+    return;
+  }
+  NSMutableArray<MZRow *> *eligible = [NSMutableArray array];
+  BOOL failed = NO;
+  for (MZRow *row in self.allRows) {
+    if (row.imageHash && self.imageIndex[row.imageHash].scanFailed) failed = YES;
+    if (row.imageHash && self.imageIndex[row.imageHash].canShare && [self.imageQuery includesDate:row.copiedAt] &&
+        !mz_jev_looks_like_secret(row.title) && !mz_jev_looks_like_secret(row.sourceContext)) {
+      [eligible addObject:row];
+    }
+  }
+  if (self.indexingImage && eligible.count < 8) {
+    [self showImageSearchStatus:@"Reading images on this Mac…"];
+    self.waitingForImages = YES;
+    return;
+  }
+  if (!eligible.count) {
+    [self showImageSearchStatus:failed ? @"Image scan unavailable" : @"Local image results"];
+    if (failed) self.jevBadge.toolTip = mz_t(@"Some images could not be checked locally. They were not sent to Jev.");
+    return;
+  }
+  [eligible sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(MZRow *a, MZRow *b) {
+    return [@(b.imageScore) compare:@(a.imageScore)];
+  }];
+  NSMutableDictionary *hashes = [NSMutableDictionary dictionary];
+  for (MZRow *row in eligible) {
+    hashes[@(row.rowID)] = row.imageHash;
+    if (hashes.count == 8) break;
+  }
+  [self showImageSearchStatus:@"Searching images with Jev…"];
+  mz_jev_search_images(self.loadedQuery, hashes, ^(NSDictionary *scores, NSString *failure) {
+    if (generation != self.jevRequestGeneration || !self.panel.isVisible || self.userDroveSelection) return;
+    self.imageScores = scores;
+    [self applyCurrentFilterPreservingSelection:0];
+    [self showImageSearchStatus:failure ? @"Jev unavailable · local results" :
+        scores.count ? @"Jev image search" : @"Local image results"];
+    if (failure) self.jevBadge.toolTip = mz_t(failure);
+  });
+}
+
+- (void)applyTaskPlan:(MZIntentPlan *)plan {
+  if (!plan || plan.blocked || self.userDroveSelection || !mz_task_enabled() ||
+      self.previousFrontmostApp.processIdentifier != plan.pid) return;
+  self.taskPlan = plan;
+  self.taskDestination = plan;
+  int64_t previousPick = self.localPick;
+  self.localPick = 0;
+  NSInteger index = [self indexOfRowID:plan.pick inRows:self.rows];
+  if (index != NSNotFound && [self.rows[index].contentHash isEqual:plan.hashes[@(plan.pick)]]) {
+    self.localPick = plan.pick;
+    [self selectRowAtIndex:index focusList:NO];
+    self.jevBadge.textColor = mz_primary_orange_shadow();
+    self.jevBadge.stringValue = [NSString stringWithFormat:@"✦ %@", mz_t(plan.reasons[@(plan.pick)])];
+    self.jevBadge.hidden = NO;
+  } else if (previousPick) {
+    self.jevBadge.hidden = YES;
+    [self selectRowAtIndex:0 focusList:NO];
+  }
+  [self applyJevRunnerUpMarks];
+}
+
+- (void)scheduleJev {
+  if (!self.panel.isVisible || self.userDroveSelection ||
+      ![self.loadedQuery isEqual:self.searchField.stringValue]) return;
+  if (self.loadedQuery.length && ![self.loadedQuery stringByTrimmingCharactersInSet:
+      NSCharacterSet.whitespaceAndNewlineCharacterSet].length) return;
+  NSUInteger generation = self.jevRequestGeneration;
+  if (self.imageQuery && self.filterMode == MZFilterModeImages) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      [self searchImagesForGeneration:generation];
+    });
+    return;
+  }
+  if ((!mz_jev_enabled() && !mz_task_enabled()) || self.imageQuery.barcodeSearch ||
+      mz_jev_looks_like_secret(self.loadedQuery)) return;
+  // Debounce searches. Opening the panel can use the freshly loaded rows now.
+  int64_t delay = self.imageQuery ? 250 * NSEC_PER_MSEC : 0;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
+    if (generation != self.jevRequestGeneration || !self.panel.isVisible || self.userDroveSelection) return;
+    pid_t pid = self.previousFrontmostApp.processIdentifier;
+    if (!mz_task_enabled()) { [self requestJevSuggestion]; return; }
+    if (!pid || !self.rows.count) return;
+    [[MZIntent shared] predict:[self.rows copy] images:[self.imageIndex copy] target:pid query:self.loadedQuery
+                    completion:^(MZIntentPlan *plan) {
+      if (generation != self.jevRequestGeneration || !self.panel.isVisible ||
+          self.previousFrontmostApp.processIdentifier != pid) return;
+      if (plan.blocked) {
+        self.taskDestination = nil;
+        if (self.localPick && !self.userDroveSelection) [self selectRowAtIndex:0 focusList:NO];
+        [self clearJevSuggestion];
+        return;
+      }
+      self.taskDestination = plan;
+      if (self.userDroveSelection) return;
+      if (NSProcessInfo.processInfo.systemUptime - self.jevStarted > 1.5) return;
+      [self applyTaskPlan:plan];
+      // A decisive local match saves a network call and avoids a second move.
+      if (!self.localPick) [self requestJevSuggestion];
+    }];
+  });
+}
+
 - (void)requestJevSuggestion {
-  [self clearJevSuggestion];
-  if (!mz_jev_enabled()) return;
+  if (!mz_jev_enabled() || !self.panel.isVisible) return;
   // A suggestion that arrives after the user has already made their own choice
   // is not help, it is theft of the selection.
   if (self.userDroveSelection) return;
 
-  // Only the entries the user can actually see are candidates, capped so a
-  // 500-item history does not turn into a 500-option question.
-  // ponytail: flat cap, rank candidates first if the top 12 miss too often.
-  NSUInteger count = MIN(self.rows.count, (NSUInteger)12);
+  BOOL ranked = mz_task_shares_ranking() && self.taskPlan != nil;
+  NSArray<MZRow *> *snapshot = nil;
+  if (ranked) {
+    NSMutableArray *selected = [NSMutableArray array];
+    for (NSNumber *key in self.taskPlan.shortlist) {
+      NSInteger index = [self indexOfRowID:key.longLongValue inRows:self.rows];
+      if (index != NSNotFound && [self.rows[index].contentHash isEqual:self.taskPlan.hashes[key]]) {
+        [selected addObject:self.rows[index]];
+      }
+    }
+    snapshot = selected;
+  } else {
+    snapshot = [self.rows subarrayWithRange:NSMakeRange(0, MIN(self.rows.count, (NSUInteger)12))];
+  }
+  NSUInteger count = snapshot.count;
   if (count < 2) return;
-  NSArray<MZRow *> *snapshot = [self.rows subarrayWithRange:NSMakeRange(0, count)];
+  if (mz_jev_clipboard_images() && NSProcessInfo.processInfo.systemUptime - self.jevStarted < 0.4) {
+    NSUInteger prepared = 0;
+    for (MZRow *row in snapshot) {
+      if (!row.imageHash.length) continue;
+      if (!self.imageIndex[row.imageHash]) {
+        NSUInteger pending = self.jevRequestGeneration;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+          if (pending == self.jevRequestGeneration) [self requestJevSuggestion];
+        });
+        return;
+      }
+      if (++prepared == 3) break;
+    }
+  }
   NSString *destination = self.previousFrontmostApp.bundleIdentifier ?: @"";
   pid_t target = self.previousFrontmostApp != nil ? self.previousFrontmostApp.processIdentifier : 0;
   NSUInteger generation = ++self.jevRequestGeneration;
@@ -2726,9 +2951,17 @@ static void mz_install_edit_menu(void) {
       for (NSUInteger i = 0; i < count; i++) {
         MZRow *row = snapshot[i];
         candidates[i].row_id = row.rowID;
+        if (ranked) {
+          candidates[i].task_hint = self.taskPlan.reasons[@(row.rowID)].UTF8String;
+          candidates[i].original_rank = (int)[self indexOfRowID:row.rowID inRows:self.rows];
+          candidates[i].content_bytes = row.contentBytes;
+        }
         candidates[i].preview = row.title.UTF8String;
         candidates[i].source_app = row.app.UTF8String;
         candidates[i].content_kind = (int)row.contentKind;
+        if (row.imageHash && self.imageIndex[row.imageHash].canShare && !mz_jev_looks_like_secret(row.sourceContext)) {
+          candidates[i].image_hash = row.imageHash.UTF8String;
+        }
         candidates[i].copied_at = row.copiedAt;
         candidates[i].copy_count = (int)row.copyCount;
         candidates[i].pinned = row.pinned ? 1 : 0;
@@ -2739,8 +2972,8 @@ static void mz_install_edit_menu(void) {
       }
       // mz_jev_suggest copies everything it needs before it returns, so the
       // candidate array and its autoreleased UTF-8 buffers can go now.
-      mz_jev_suggest(target, candidates, count,
-                     ^(int64_t rowID, double confidence, NSArray<NSNumber *> *runnerUps, NSString *status) {
+      mz_jev_suggest(target, candidates, count, self.jevStarted,
+                     ^(int64_t rowID, double confidence, NSArray<NSNumber *> *runnerUps, NSString *status, BOOL visual) {
         if (!self.panel.isVisible || generation != self.jevRequestGeneration) return;
         // Between the request going out and the answer coming back the user
         // may have started choosing for themselves. They win.
@@ -2748,19 +2981,17 @@ static void mz_install_edit_menu(void) {
         // The panel only ever shows a pick. Setup and service problems
         // (no key, timeout, rejected key) belong to Settings, which already
         // reports them; repeating them here nags on every open.
-        (void)status;
+        if (status) [self setJevStatus:status color:mz_warning_yellow()];
         if (rowID <= 0) return;
         NSInteger index = [self indexOfRowID:rowID inRows:self.rows];
-        if (index < 0) return;
+        if (index == NSNotFound) return;
         self.jevSuggestedRowID = rowID;
         self.jevSuggestedConfidence = confidence;
         self.jevRunnerUpRowIDs = [NSSet setWithArray:runnerUps ?: @[]];
         [self applyJevRunnerUpMarks];
         [self selectRowAtIndex:index focusList:NO];
-        // selectRowAtIndex is also the user's path, so clear the flag it set.
-        self.userDroveSelection = NO;
         self.jevBadge.textColor = mz_primary_orange_shadow();
-        self.jevBadge.stringValue = [NSString stringWithFormat:@"✦ %@ · %.0f%%", mz_t(@"Jev picked"), confidence * 100.0];
+        self.jevBadge.stringValue = [NSString stringWithFormat:@"✦ %@ · %.0f%%", mz_t(visual ? @"Jev visual pick" : @"Jev picked"), confidence * 100.0];
         self.jevBadge.hidden = NO;
       });
       free(candidates);
@@ -2791,7 +3022,17 @@ static void mz_install_edit_menu(void) {
   return NSNotFound;
 }
 
+- (void)noteManualSelection {
+  if (self.userDroveSelection) return;
+  self.userDroveSelection = YES;
+  if (self.imageQuery && self.filterMode == MZFilterModeImages && !self.imageScores) {
+    [self clearJevSuggestion];
+    [self showImageSearchStatus:@"Local image results"];
+  }
+}
+
 - (void)selectRowID:(int64_t)rowID {
+  [self noteManualSelection];
   NSInteger index = [self indexOfRowID:rowID inRows:self.rows];
   mz_debug_log(@"selectRowID rowID=%lld index=%ld", rowID, (long)index);
   if (index == NSNotFound) return;
@@ -2814,13 +3055,25 @@ static void mz_install_edit_menu(void) {
   if (action == MZ_APP_ACTION_TOGGLE_PIN) {
     [self optimisticallyTogglePinForRowID:rowID];
   }
+  // Hiding invalidates both the recommendation and its evaluation sample.
+  int64_t token = 0;
+  if (action == MZ_APP_ACTION_PASTE || action == MZ_APP_ACTION_PASTE_PLAIN) {
+    NSInteger rank = [self indexOfRowID:rowID inRows:self.rows];
+    if (rank == NSNotFound) return NO;
+    if (mz_task_enabled() && self.taskDestination.pid == snapshot.processIdentifier) {
+      token = [[MZIntent shared] choice:self.rows[rank] plan:self.taskDestination rank:rank
+                            suggested:self.jevSuggestedRowID ?: self.localPick manual:self.userDroveSelection
+                             searched:self.searchField.stringValue.length > 0];
+    }
+    mz_app_log_paste(self, action, rowID);
+  }
   if (hidesPanel) [self hide];
   // Re-pin the snapshot so PASTE can read it, and leave it in place after
   // dispatch: nulling it here made any non-hiding action (star toggle, ⌘P,
   // Reveal) destroy the paste target for the rest of the session. The
   // workspace-activation observer keeps the property fresh from here on.
   self.previousFrontmostApp = snapshot;
-  mz_app_dispatch_action(self, action, rowID);
+  mz_app_dispatch_action(self, action, rowID, token);
   return YES;
 }
 
@@ -3054,7 +3307,7 @@ static void mz_install_edit_menu(void) {
 }
 
 - (void)moveSelectionByDelta:(NSInteger)delta focusList:(BOOL)focusList {
-  self.userDroveSelection = YES;
+  [self noteManualSelection];
   if (self.rows.count == 0) return;
   NSInteger selected = self.selectedRowIndex;
   if (selected < 0) selected = 0;
@@ -3062,14 +3315,14 @@ static void mz_install_edit_menu(void) {
 }
 
 - (void)moveSelectionByPageDelta:(NSInteger)delta focusList:(BOOL)focusList {
-  self.userDroveSelection = YES;
+  [self noteManualSelection];
   if (self.rows.count == 0) return;
   NSInteger step = MAX(1, (NSInteger)floor(self.listScrollView.contentView.bounds.size.height / 74.0) - 1);
   [self moveSelectionByDelta:delta * step focusList:focusList];
 }
 
 - (void)moveSelectionToBoundary:(BOOL)toEnd focusList:(BOOL)focusList {
-  self.userDroveSelection = YES;
+  [self noteManualSelection];
   if (self.rows.count == 0) return;
   [self selectRowAtIndex:(toEnd ? (NSInteger)self.rows.count - 1 : 0) focusList:focusList];
 }
@@ -3096,7 +3349,21 @@ static void mz_install_edit_menu(void) {
         include = row.pinned;
         break;
     }
-    if (include) [self.rows addObject:row];
+    if (!include) continue;
+    row.visualMatch = 0;
+    if (row.imageHash.length && self.imageQuery) {
+      if (![self.imageQuery includesDate:row.copiedAt]) continue;
+      row.visualMatch = [self.imageScores[@(row.rowID)] doubleValue];
+      if (!row.imageScore && row.visualMatch < 0.5) continue;
+    }
+    [self.rows addObject:row];
+  }
+  if (self.imageQuery && self.filterMode != MZFilterModeLinks && self.filterMode != MZFilterModeText) {
+    [self.rows sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(MZRow *a, MZRow *b) {
+      // All and Favorites keep their normal order ahead of OCR-only matches.
+      if (self.filterMode != MZFilterModeImages) return [@(a.needsImageMatch) compare:@(b.needsImageMatch)];
+      return [@(b.searchRank) compare:@(a.searchRank)];
+    }];
   }
 
   NSInteger match = -1;
@@ -3182,7 +3449,11 @@ static void mz_install_edit_menu(void) {
   MZFilterMode next = (MZFilterMode)sender.tag;
   if (next == self.filterMode) return;
   int64_t selectedRowID = [self selectedItem] ? [self selectedItem].rowID : 0;
+  [self clearJevSuggestion];
+  self.userDroveSelection = NO;
+  self.jevStarted = NSProcessInfo.processInfo.systemUptime;
   self.filterMode = next;
+  [self updateSearchChrome];
   self.filterChangeGeneration += 1;
   NSUInteger generation = self.filterChangeGeneration;
 
@@ -3193,12 +3464,14 @@ static void mz_install_edit_menu(void) {
 
   dispatch_async(dispatch_get_main_queue(), ^{
     if (generation != self.filterChangeGeneration) return;
+    [self indexNextImage];
     [self applyCurrentFilterPreservingSelection:selectedRowID];
+    [self scheduleJev];
   });
 }
 
 - (void)selectRowForItemView:(MZClipboardCellView *)sender {
-  self.userDroveSelection = YES;
+  [self noteManualSelection];
   MZRow *row = [sender.objectValue isKindOfClass:[MZRow class]] ? sender.objectValue : nil;
   if (row == nil) return;
   mz_debug_log(@"selectRowForItemView rowID=%lld title=%@", row.rowID, row.title);
@@ -3291,7 +3564,9 @@ static void mz_install_edit_menu(void) {
 
 - (void)clearUnpinned:(id)sender {
   (void)sender;
-  mz_app_dispatch_action(self, MZ_APP_ACTION_CLEAR_UNPINNED, 0);
+  [self endJevSession];
+  [[MZIntent shared] reset];
+  mz_app_dispatch_action(self, MZ_APP_ACTION_CLEAR_UNPINNED, 0, 0);
 }
 
 - (void)clearAll:(id)sender {
@@ -3304,12 +3579,14 @@ static void mz_install_edit_menu(void) {
   [alert addButtonWithTitle:mz_t(@"Clear All")];
   [alert addButtonWithTitle:mz_t(@"Cancel")];
   if ([alert runModal] != NSAlertFirstButtonReturn) return;
-  mz_app_dispatch_action(self, MZ_APP_ACTION_CLEAR_ALL, 0);
+  [self endJevSession];
+  [[MZIntent shared] reset];
+  mz_app_dispatch_action(self, MZ_APP_ACTION_CLEAR_ALL, 0, 0);
 }
 
 - (void)quitApplication:(id)sender {
   (void)sender;
-  mz_app_dispatch_action(self, MZ_APP_ACTION_QUIT, 0);
+  mz_app_dispatch_action(self, MZ_APP_ACTION_QUIT, 0, 0);
 }
 
 // The menu item and the Settings switch are two views of one flag; whichever
@@ -3333,11 +3610,127 @@ static void mz_install_edit_menu(void) {
 #pragma clang diagnostic pop
     }
   }
-  if (enabled && self.panel.isVisible) {
-    [self requestJevSuggestion];
-  } else {
-    [self clearJevSuggestion];
+  [self resetJevAfterSettingsChange];
+}
+
+- (void)resetJevAfterSettingsChange {
+  // Never resend a previous screen or typed query to a newly chosen service.
+  [self endJevSession];
+  [self updateSearchChrome];
+  [self indexNextImage];
+  if (self.panel.isVisible) [self applyCurrentFilterPreservingSelection:self.selectedItem.rowID];
+}
+
+- (NSAlert *)privacyAlert:(NSString *)title note:(NSString *)noteText
+                   titles:(NSArray<NSString *> *)titles details:(NSArray<NSString *> *)details
+                   states:(NSArray<NSNumber *> *)states {
+  NSAlert *alert = [NSAlert new];
+  alert.messageText = title;
+  alert.informativeText = noteText;
+  CGFloat height = titles.count > 2 ? 72 : 88;
+  NSView *form = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 408, height * titles.count - 2)];
+  for (NSUInteger i = 0; i < titles.count; i++) {
+    CGFloat top = NSHeight(form.bounds) - height * i;
+    NSButton *check = [NSButton checkboxWithTitle:mz_t(titles[i]) target:nil action:nil];
+    check.frame = NSMakeRect(0, top - 23, 408, 22);
+    check.tag = i + 1;
+    check.state = states[i].boolValue ? NSControlStateValueOn : NSControlStateValueOff;
+    check.accessibilityLabel = check.title;
+    check.accessibilityHelp = mz_t(details[i]);
+    [form addSubview:check];
+    NSTextField *note = [NSTextField wrappingLabelWithString:mz_t(details[i])];
+    note.font = [NSFont systemFontOfSize:12];
+    note.textColor = NSColor.secondaryLabelColor;
+    note.frame = NSMakeRect(20, top - height + 2, 385, height - 27);
+    [form addSubview:note];
   }
+  alert.accessoryView = form;
+  [alert addButtonWithTitle:mz_t(@"Save")];
+  [alert addButtonWithTitle:mz_t(@"Cancel")];
+  return alert;
+}
+
+- (NSAlert *)imagePrivacyAlert {
+  return [self privacyAlert:[NSString stringWithFormat:mz_t(@"Image sharing with %@"), mz_jev_service_name()]
+                       note:mz_t(@"Only while Jev is on. These settings apply to this service. Images can contain personal details that text filters miss.")
+                     titles:@[@"Clipboard images and image searches", @"Screen around the paste target"]
+                    details:@[@"Share up to 3 thumbnails per suggestion. In Images, share your search and up to 8 thumbnails after you pause typing.",
+                              @"Share a crop of the destination app for suggestions. Screen Recording is required. With this off, only recognized text is shared."]
+                     states:@[@(mz_jev_clipboard_images()), @(mz_jev_screen_image())]];
+}
+
+- (NSAlert *)taskPrivacyAlert {
+  NSAlert *alert = [self privacyAlert:mz_t(@"Task memory")
+      note:mz_t(@"Local suggestions can run without Jev. Enable Accessibility for field labels and selection context.")
+      titles:@[@"Predict from my current task", @"Learn from my choices", @"Accept local app integrations",
+               @"Let Jev compare older candidates", @"Read missing labels at copy time"]
+      details:@[
+        @"Keep labels, selection context and window changes for 10 minutes. Read nearby text and compare images locally when the panel opens.",
+        @"Keep up to 4,096 local events with hashed locations, item references and paste outcomes. Clear them separately at any time.",
+        @"Receive limited hints from the optional browser, terminal and editor helpers while that app is active. No command text or form values.",
+        [NSString stringWithFormat:mz_t(@"When Jev is on, share up to 12 candidates from all history and brief match reasons with %@. Image permissions still apply."), mz_jev_service_name()],
+        @"If a short value has no label, check a small area of its source window once. The image stays local and is discarded."
+      ] states:mz_task_settings()];
+  [alert addButtonWithTitle:mz_t(@"Forget learning…")];
+  if ([NSBundle.mainBundle URLForResource:@"Integrations" withExtension:nil]) {
+    [alert addButtonWithTitle:mz_t(@"Open integrations folder")];
+  }
+  return alert;
+}
+
+- (void)changeTaskPrivacy:(id)sender {
+  NSAlert *alert = [self taskPrivacyAlert];
+  NSModalResponse result = [alert runModal];
+  while (result == NSAlertThirdButtonReturn + 1) {
+    NSURL *folder = [NSBundle.mainBundle URLForResource:@"Integrations" withExtension:nil];
+    if (folder) [NSWorkspace.sharedWorkspace openURL:folder];
+    result = [alert runModal];
+  }
+  if (result == NSAlertThirdButtonReturn) {
+    NSAlert *ask = [NSAlert new];
+    ask.messageText = mz_t(@"Forget task history?");
+    ask.informativeText = mz_t(@"This clears task examples and short-term context. Clipboard items are kept.");
+    [ask addButtonWithTitle:mz_t(@"Forget")];
+    [ask addButtonWithTitle:mz_t(@"Cancel")];
+    if ([ask runModal] != NSAlertFirstButtonReturn) return;
+    [self endJevSession];
+    [[MZIntent shared] forget:^(BOOL ok) {
+      if (ok) [NSUserDefaults.standardUserDefaults removeObjectForKey:@"MZTaskLocalSalt"];
+      [self setJevStatus:ok ? @"Task history cleared." : @"Could not clear task history."
+                  color:ok ? mz_text_secondary() : mz_warning_yellow()];
+    }];
+    return;
+  }
+  if (result != NSAlertFirstButtonReturn) return;
+  BOOL state[5];
+  for (NSInteger i = 0; i < 5; i++) {
+    NSButton *box = [alert.accessoryView viewWithTag:i + 1];
+    state[i] = box.state == NSControlStateValueOn;
+  }
+  [self endJevSession];
+  [[MZIntent shared] reset];
+  mz_task_configure(state[0], state[1], state[2], state[3], state[4]);
+  mz_task_listen(mz_task_bridge_enabled());
+  self.settingsTaskButton.active = mz_task_enabled();
+  [self.settingsTaskButton setNeedsDisplay:YES];
+  [self updateSearchChrome];
+  @synchronized (self.imageIndex) { [self.imageIndex removeAllObjects]; }
+  [self indexNextImage];
+  if (mz_task_enabled()) {
+    mz_ocr_prewarm();
+    mz_task_change_owner(nil, NSWorkspace.sharedWorkspace.frontmostApplication);
+    if (!self.loadedQuery.length) [[MZIntent shared] setHistory:[self.allRows copy] images:[self.imageIndex copy]];
+  }
+}
+
+- (void)changeImagePrivacy:(id)sender {
+  NSAlert *alert = [self imagePrivacyAlert];
+  if ([alert runModal] != NSAlertFirstButtonReturn) return;
+  NSButton *clipboard = [alert.accessoryView viewWithTag:1];
+  NSButton *screen = [alert.accessoryView viewWithTag:2];
+  mz_jev_set_images(clipboard.state == NSControlStateValueOn, screen.state == NSControlStateValueOn);
+  [self resetJevAfterSettingsChange];
+  [self updateJevSettingsStatus];
 }
 
 - (void)toggleJevDebug:(id)sender {
@@ -3345,6 +3738,9 @@ static void mz_install_edit_menu(void) {
   if (self.inspectorWindow.isVisible) {
     [self.inspectorWindow orderOut:nil];
     mz_jev_set_debug(NO);
+    mz_ocr_clear_debug_capture();
+    mz_jev_log_clear();
+    self.inspectorImage.image = nil;
     self.jevScreenMenuItem.state = NSControlStateValueOff;
     [self syncClickTrace];
     return;
@@ -3460,7 +3856,7 @@ static void mz_install_edit_menu(void) {
     CGImageRelease(capture);
   } else {
     self.inspectorImage.image = nil;
-    self.inspectorCaption.stringValue = mz_t(@"No screen read yet — apps that report a text field never need one.");
+    self.inspectorCaption.stringValue = mz_t(@"No screen read yet.");
   }
 }
 
@@ -3584,8 +3980,10 @@ static void mz_install_edit_menu(void) {
     return;
   }
   self.settingsJevStatus.textColor = mz_text_secondary();
-  self.settingsJevStatus.stringValue =
-      mz_t(@"On — sends previews, the field and the screen around it. Never credentials.");
+  BOOL photos = mz_jev_clipboard_images(), screen = mz_jev_screen_image();
+  self.settingsJevStatus.stringValue = mz_t(photos
+      ? (screen ? @"Text, clipboard thumbnails and a screen crop." : @"Text and clipboard thumbnails.")
+      : (screen ? @"Text and a crop of the destination app." : @"Text previews, field and screen text only."));
 }
 
 - (void)setJevStatus:(NSString *)message color:(NSColor *)color {
@@ -3640,14 +4038,14 @@ static void mz_install_edit_menu(void) {
   // A different service is a different key; if it has none yet, that is the
   // next thing to type.
   if (mz_jev_api_key() == nil) [self.settingsWindow makeFirstResponder:self.settingsJevKeyField];
-  if (mz_jev_enabled() && self.panel.isVisible) [self requestJevSuggestion];
+  [self resetJevAfterSettingsChange];
 }
 
 // Returns NO when the person cancelled.
 - (BOOL)editCustomJevEndpoint {
   NSArray<NSString *> *labels = @[ mz_t(@"Base URL"), mz_t(@"Model"), mz_t(@"Extra header"), mz_t(@"Header value") ];
   NSArray<NSString *> *hints = @[ @"https://gateway.ai.cloudflare.com/v1/<account>/<gateway>/custom-<slug>",
-                                  @"jev-latest", @"cf-aig-authorization",
+                                  @"jev-1.16.0", @"cf-aig-authorization",
                                   mz_jev_custom_has_header_value() ? @"••••••••••••" : @"Bearer …" ];
   NSArray<NSString *> *values = @[ mz_jev_custom_base_url(),
                                    mz_jev_custom_model(),
@@ -3716,11 +4114,13 @@ static void mz_install_edit_menu(void) {
   // Verify before storing: a rejected key must never become the stored one,
   // or the next open would report "On" for a setup that cannot work.
   self.settingsJevSave.enabled = NO;
+  self.settingsJevServiceButton.enabled = NO;
   self.settingsJevKeyField.enabled = NO;
   [self setJevStatus:@"Checking the key…" color:mz_text_secondary()];
 
   mz_jev_verify_api_key(entered, ^(BOOL ok, NSString *message) {
     self.settingsJevSave.enabled = YES;
+    self.settingsJevServiceButton.enabled = YES;
     self.settingsJevKeyField.enabled = YES;
     if (!ok) {
       // Keep the typed key so a typo can be fixed in place.
@@ -3939,8 +4339,16 @@ static void mz_open_privacy_pane(NSString *anchor) {
   [self updatePermissionRows];
 
   NSTextField *jev = mz_label(mz_t(@"Suggestions"), [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold], mz_text_secondary());
-  jev.frame = NSMakeRect(28, 160, 464, 20);
+  jev.frame = NSMakeRect(28, 160, 248, 20);
   [content addSubview:jev];
+  self.settingsTaskButton = [self filterButtonWithTitle:mz_t(@"Task memory…") tag:-1];
+  self.settingsTaskButton.framed = YES;
+  self.settingsTaskButton.accentCorner = NO;
+  self.settingsTaskButton.active = mz_task_enabled();
+  self.settingsTaskButton.action = @selector(changeTaskPrivacy:);
+  self.settingsTaskButton.accessibilityLabel = mz_t(@"Task memory…");
+  self.settingsTaskButton.frame = NSMakeRect(330, 155, 164, 32);
+  [content addSubview:self.settingsTaskButton];
 
   NSView *jev_card = [[NSView alloc] initWithFrame:NSMakeRect(24, 24, 472, 126)];
   jev_card.wantsLayer = YES;
@@ -3952,8 +4360,17 @@ static void mz_open_privacy_pane(NSString *anchor) {
 
   NSTextField *jev_title = mz_label(mz_t(@"Suggest what to paste (Jev)"),
                                     [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold], mz_text_primary());
-  jev_title.frame = NSMakeRect(16, 92, 360, 22);
+  jev_title.frame = NSMakeRect(16, 92, 248, 22);
   [jev_card addSubview:jev_title];
+
+  self.settingsImagePrivacy = [self filterButtonWithTitle:mz_t(@"Image privacy…") tag:-1];
+  self.settingsImagePrivacy.framed = YES;
+  self.settingsImagePrivacy.accentCorner = NO;
+  self.settingsImagePrivacy.action = @selector(changeImagePrivacy:);
+  self.settingsImagePrivacy.target = self;
+  self.settingsImagePrivacy.accessibilityLabel = mz_t(@"Image privacy…");
+  self.settingsImagePrivacy.frame = NSMakeRect(266, 85, 132, 34);
+  [jev_card addSubview:self.settingsImagePrivacy];
 
   // The switch's size is the system's, not ours (it grew with newer macOS),
   // so measure it and pin its trailing edge to the card's content inset.
@@ -4038,8 +4455,10 @@ static void mz_open_privacy_pane(NSString *anchor) {
   clear_all.nextKeyView = self.settingsHotkeyButton;
   self.settingsHotkeyButton.nextKeyView = permission;
   permission.nextKeyView = self.settingsScreenButton;
-  self.settingsScreenButton.nextKeyView = self.settingsJevSwitch;
-  self.settingsJevSwitch.nextKeyView = self.settingsJevServiceButton;
+  self.settingsScreenButton.nextKeyView = self.settingsTaskButton;
+  self.settingsTaskButton.nextKeyView = self.settingsJevSwitch;
+  self.settingsJevSwitch.nextKeyView = self.settingsImagePrivacy;
+  self.settingsImagePrivacy.nextKeyView = self.settingsJevServiceButton;
   self.settingsJevServiceButton.nextKeyView = self.settingsJevKeyField;
   self.settingsJevKeyField.nextKeyView = jev_save;
   jev_save.nextKeyView = close;
@@ -4189,7 +4608,7 @@ static void mz_open_privacy_pane(NSString *anchor) {
     self.settingsButton.accessibilityLabel = self.settingsButton.toolTip;
   }
   if (self.searchField != nil) {
-    self.searchField.placeholderString = mz_t(@"Search clipboard history...");
+    [self updateSearchChrome];
     self.searchField.accessibilityLabel = mz_t(@"Search Clipboard History");
   }
   if (self.searchHint != nil) {
@@ -4219,7 +4638,10 @@ static void mz_open_privacy_pane(NSString *anchor) {
     if (item.action == @selector(pasteSelectedAsPlainText:)) item.title = mz_t(@"Paste as Plain Text");
     if (item.action == @selector(revealSelected:)) item.title = mz_t(@"Reveal");
     if (item.action == @selector(showSettings:)) item.title = mz_t(@"Settings");
-    if (item.action == @selector(toggleJevSuggestions:)) item.title = mz_t(@"Suggest what to paste (Jev)");
+    if (item.action == @selector(toggleJevSuggestions:)) {
+      item.title = mz_t(@"Suggest what to paste (Jev)");
+      item.toolTip = mz_t(@"Share previews and paste context with Jev. Control images separately in Settings.");
+    }
     if (item.action == @selector(toggleJevDebug:)) item.title = mz_t(@"Log Jev Decisions");
     if (item.action == @selector(quitApplication:)) item.title = mz_t(@"Quit");
   }
@@ -4232,6 +4654,8 @@ static void mz_open_privacy_pane(NSString *anchor) {
     self.settingsHistoryButton = nil;
     self.settingsHotkeyButton = nil;
     self.settingsJevSwitch = nil;
+    self.settingsImagePrivacy = nil;
+    self.settingsTaskButton = nil;
     self.settingsJevServiceButton = nil;
     self.settingsJevKeyField = nil;
     self.settingsJevStatus = nil;
@@ -4274,13 +4698,22 @@ static void mz_open_privacy_pane(NSString *anchor) {
   (void)sender;
   if (self.searchField.stringValue.length == 0) return;
   self.searchField.stringValue = @"";
+  self.userDroveSelection = NO;
   [self updateSearchChrome];
   [self focusSearchFieldSelectingText:NO];
-  void (*search)(const char *) = self.callbacks.on_search;
-  if (search != NULL) dispatch_async(mz_db_queue(), ^{ search(""); });
+  [self clearJevSuggestion];
+  [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(dispatchPendingSearch:) object:nil];
+  [self dispatchPendingSearch:nil];
 }
 
 - (void)updateSearchChrome {
+  NSString *hint = @"Search clipboard history...";
+  if (self.filterMode == MZFilterModeImages) {
+    hint = mz_jev_enabled() && mz_jev_clipboard_images() ? @"Describe an image for Jev or search text…"
+                                                        : @"Search image text, colors or dates locally…";
+  }
+  self.searchField.placeholderString = mz_t(hint);
+  self.searchField.accessibilityHelp = mz_t(hint);
   BOOL has_query = self.searchField.stringValue.length > 0;
   self.searchHint.hidden = has_query;
   self.searchClearButton.hidden = !has_query;
@@ -4309,8 +4742,11 @@ static void mz_open_privacy_pane(NSString *anchor) {
   }
 
   if (self.searchField.stringValue.length > 0) {
-    self.emptyStateTitleLabel.stringValue = mz_t(@"No Matches");
-    self.emptyStateBodyLabel.stringValue = mz_t(@"Try another search or clear the query.");
+    BOOL reading = self.indexingImage && (self.filterMode == MZFilterModeImages || self.filterMode == MZFilterModeAll);
+    self.emptyStateTitleLabel.stringValue = mz_t(reading ? @"Reading images on this Mac…" : @"No Matches");
+    self.emptyStateBodyLabel.stringValue = mz_t(reading ? @"Checking local images. Results will appear here."
+        : self.filterMode == MZFilterModeAll && mz_jev_enabled() && mz_jev_clipboard_images()
+            ? @"Try the Images tab to search by description." : @"Try another search or clear the query.");
     self.emptyStateActionButton.title = mz_t(@"Clear Search");
     self.emptyStateActionButton.hidden = NO;
   } else if (self.filterMode != MZFilterModeAll) {
@@ -4352,7 +4788,7 @@ static void mz_open_privacy_pane(NSString *anchor) {
 }
 
 - (BOOL)handleKeyEvent:(NSEvent *)event {
-  if (!self.panel.isVisible) return NO;
+  if (!self.panel.isVisible || NSApp.modalWindow != nil) return NO;
 
   NSResponder *first = self.panel.firstResponder;
   NSText *editor = [first isKindOfClass:[NSText class]] ? (NSText *)first : nil;
@@ -4458,6 +4894,10 @@ static void mz_open_privacy_pane(NSString *anchor) {
 }
 
 - (NSImage *)iconForRow:(MZRow *)row {
+  if (self.imageQuery && row.imageHash) {
+    NSImage *image = self.imageIndex[row.imageHash].preview;
+    if (image) return image;
+  }
   if (row.app.length > 0) {
     NSImage *cached = self.iconCache[row.app];
     if (cached != nil) return cached;
@@ -4515,11 +4955,10 @@ static void mz_open_privacy_pane(NSString *anchor) {
 }
 
 - (void)controlTextDidChange:(NSNotification *)obj {
-  // Typing is not choosing a row, it is narrowing the list -- so the previous
-  // answer is stale but a fresh one on the smaller candidate set is better
-  // than none. -dispatchPendingSearch re-asks once the rows have landed.
-  [self clearJevSuggestion];
   if (obj.object != self.searchField) return;
+  [self clearJevSuggestion];
+  self.pendingRefresh = 0;
+  self.userDroveSelection = NO;
   [self updateSearchChrome];
   if (self.callbacks.on_search == NULL) return;
   // Coalesce rapid keystrokes; only the last query within the debounce window runs the
@@ -4533,18 +4972,15 @@ static void mz_open_privacy_pane(NSString *anchor) {
 }
 
 - (void)dispatchPendingSearch:(id)sender {
-  // Rows arrive asynchronously from the db queue; give them the same head
-  // start -show gives them before asking Jev about the filtered set.
-  // ponytail: fixed delay, move to a set_rows hook if a slow db makes it miss.
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
-                 dispatch_get_main_queue(), ^{
-    if (self.panel.isVisible) [self requestJevSuggestion];
-  });
   (void)sender;
-  void (*search)(const char *) = self.callbacks.on_search;
+  if ([(NSTextView *)self.searchField.currentEditor hasMarkedText]) return;
+  self.jevStarted = NSProcessInfo.processInfo.systemUptime;
+  void (*search)(const char *, uint64_t) = self.callbacks.on_search;
   if (search == NULL || self.searchField == nil) return;
   NSString *query = [self.searchField.stringValue copy];
-  dispatch_async(mz_db_queue(), ^{ search(query.UTF8String); });
+  uint64_t request = self.jevRequestGeneration;
+  self.pendingRefresh = request;
+  dispatch_async(mz_db_queue(), ^{ search(query.UTF8String, request); });
 }
 
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)commandSelector {
@@ -4624,6 +5060,9 @@ static void mz_audit_clicks_in(NSView *view, NSView *frame_view, NSMutableArray<
     for (NSView *child in view.subviews) mz_audit_clicks_in(child, frame_view, failures, audited);
     return;
   }
+  // Virtualized lists intentionally keep a few offscreen rows alive.
+  NSRect area = view.enclosingScrollView ? NSIntersectionRect(view.visibleRect, view.bounds) : view.bounds;
+  if (view.enclosingScrollView && NSIsEmptyRect(area)) return;
   *audited += 1;
   static const CGFloat spots[5][2] = {{0.5, 0.5}, {0.12, 0.5}, {0.88, 0.5}, {0.5, 0.2}, {0.5, 0.8}};
   NSString *name = view.accessibilityLabel.length > 0 ? view.accessibilityLabel
@@ -4631,8 +5070,8 @@ static void mz_audit_clicks_in(NSView *view, NSView *frame_view, NSMutableArray<
       : NSStringFromClass(view.class);
   BOOL reached = NO;
   for (int i = 0; i < 5; i++) {
-    NSPoint local = NSMakePoint(NSMinX(view.bounds) + NSWidth(view.bounds) * spots[i][0],
-                                NSMinY(view.bounds) + NSHeight(view.bounds) * spots[i][1]);
+    NSPoint local = NSMakePoint(NSMinX(area) + NSWidth(area) * spots[i][0],
+                                NSMinY(area) + NSHeight(area) * spots[i][1]);
     // The frame view has no superview, so its hitTest: takes window coordinates.
     NSView *hit = [frame_view hitTest:[view convertPoint:local toView:nil]];
     BOOL own = hit != nil && (hit == view || [hit isDescendantOf:view]);
@@ -4689,8 +5128,18 @@ static NSUInteger mz_audit_clicks(NSWindow *window, NSString *label, NSUInteger 
 // `maccy-zig ui-self-check`. Builds the real windows off screen -- never shown,
 // never activated -- and audits them, in both languages because string lengths
 // move and resize things.
+static void mz_isolate_ui_checks(BOOL task) {
+  NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+  [defaults removeVolatileDomainForName:NSArgumentDomain];
+  [defaults setVolatileDomain:@{@"MZLocalTaskMemory": @(task), @"MZLocalLearning": @(task),
+      @"MZTaskLocalSalt": @"test-only", @"MZLocalCopyLabels": @NO, @"MZJevEnabled": @NO, @"MZContextAdapters": @NO,
+      @"MZContextRerank": @{}, @"MZJevImageConsent": @{}, @"MZJevService": @0, @"MZJevDebug": @NO}
+                      forName:NSArgumentDomain];
+}
+
 int mz_app_ui_self_check(void) {
   @autoreleasepool {
+    mz_isolate_ui_checks(NO);
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
     NSUInteger failed = 0;
@@ -4703,13 +5152,42 @@ int mz_app_ui_self_check(void) {
       [gController buildSettingsWindow];
       mz_audit_clicks(gController.settingsWindow, [@"Settings, " stringByAppendingString:suffix], &failed);
 
+      NSAlert *task = [gController taskPrivacyAlert];
+      [task layout];
+      mz_audit_clicks(task.window, [@"Task memory, " stringByAppendingString:suffix], &failed);
+      for (NSInteger tag = 1; tag <= 5; tag++) {
+        NSButton *check = [task.accessoryView viewWithTag:tag];
+        NSInteger state = check.state;
+        [check performClick:nil];
+        if (!check || check.state == state || !check.accessibilityHelp.length) failed++;
+      }
+      NSAlert *privacy = [gController imagePrivacyAlert];
+      [privacy layout];
+      mz_audit_clicks(privacy.window, [@"Image privacy, " stringByAppendingString:suffix], &failed);
+      for (NSInteger tag = 1; tag <= 2; tag++) {
+        NSButton *check = [privacy.accessoryView viewWithTag:tag];
+        NSInteger state = check.state;
+        [check performClick:nil];
+        if (!check || check.state == state || !check.accessibilityHelp.length) {
+          fprintf(stderr, "ui-self-check FAIL: image consent control %ld\n", (long)tag);
+          failed++;
+        }
+      }
+
       [gController buildPanel];
       MZAppRow rows[3] = {
         {.id = 1, .title = "https://example.com/a", .subtitle = "", .app = "com.apple.Safari", .copied_at = 1, .content_kind = 1},
         {.id = 2, .title = "git status", .subtitle = "", .app = "com.apple.Terminal", .copied_at = 2, .content_kind = 1, .pinned = 1},
         {.id = 3, .title = "hello", .subtitle = "", .app = "", .copied_at = 3, .content_kind = 1},
       };
-      mz_app_set_rows(rows, 3);
+      mz_app_set_rows(rows, 3, "", 0);
+      // A poll returning just before the requested refresh cannot consume it.
+      gController.pendingRefresh = 24;
+      mz_app_set_rows(NULL, 0, "", 0);
+      mz_app_set_rows(NULL, 0, "", 23);
+      if (gController.pendingRefresh != 24 || gController.rows.count != 3) failed++;
+      mz_app_set_rows(rows, 3, "", 24);
+      if (gController.pendingRefresh != 0 || gController.rows.count != 3) failed++;
       mz_audit_clicks(gController.panel, [@"Panel, " stringByAppendingString:suffix], &failed);
 
       // The shortcut hint is a button: pressing it puts the caret in the search field.
@@ -4747,6 +5225,151 @@ int mz_app_ui_self_check(void) {
     }
     printf("ui-self-check %s\n", failed == 0 ? "ok" : "FAILED");
     return failed == 0 ? 0 : 1;
+  }
+}
+
+// Isolated command only. Use the real database queue and panel, but never
+// install the hotkey, read the live pasteboard or post synthetic keystrokes.
+int mz_app_task_self_check(void (*search)(const char *)) {
+  @autoreleasepool {
+    mz_isolate_ui_checks(YES);
+    if (!mz_task_learns() || mz_task_shares_ranking() || mz_task_bridge_enabled() || mz_jev_enabled()) return 1;
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    gController = [[MZAppController alloc] initWithCallbacks:(MZAppCallbacks){0}];
+    [gController buildPanel];
+    gController.previousFrontmostApp = NSRunningApplication.currentApplication;
+    search("");
+    if (gController.rows.count != 32 || gController.selectedItem.rowID == 1) return 2;
+    NSDictionary *frame = @{@"app_bundle_id": @"com.example.Form", @"window_title": @"Fixture",
+                            @"focused_field_label": @"Email address", @"pid": @(getpid())};
+    __block MZIntentPlan *plan;
+    MZIntent *intent = MZIntent.shared;
+    [intent rank:[gController.rows copy] images:@{} frame:frame ready:^(MZIntentPlan *result) { plan = result; }];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
+    while (!plan && deadline.timeIntervalSinceNow > 0) {
+      [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    if (!plan || plan.pick != 1 || plan.shortlist.count != 12) return 3;
+    [gController applyTaskPlan:plan];
+    if (gController.selectedItem.rowID != 1 || gController.jevBadge.hidden || !gController.selectedItem.taskReason.length) return 4;
+    MZClipboardCellView *picked = [gController visibleItemViewForRowIndex:gController.selectedRowIndex];
+    if (!picked || !NSIntersectsRect(picked.rowButton.visibleRect, picked.rowButton.bounds)) return 10;
+    NSUInteger failed = 0;
+    mz_audit_clicks(gController.panel, @"Local task prediction", &failed);
+    if (failed) return 5;
+    [gController moveSelectionByDelta:-1 focusList:NO];
+    int64_t manual = gController.selectedItem.rowID;
+    [gController applyTaskPlan:plan];
+    if (manual == 1 || gController.selectedItem.rowID != manual) return 6;
+    int64_t token = [intent choice:gController.selectedItem plan:plan rank:gController.selectedRowIndex
+                        suggested:1 manual:YES searched:NO];
+    if (!token) return 7;
+    [intent advance:token stage:MZ_TASK_WRITTEN];
+    [intent advance:token stage:MZ_TASK_POSTED];
+    __block MZTaskEvent stored;
+    __block int count;
+    dispatch_sync(mz_db_queue(), ^{ count = mz_task_load(&stored, 1); });
+    if (count != 1 || stored.item != manual || stored.rejected != 1 ||
+        stored.stage != MZ_TASK_POSTED || !stored.field || !stored.manual) return 8;
+    __block BOOL forgotten = NO;
+    [intent forget:^(BOOL ok) { forgotten = ok; }];
+    deadline = [NSDate dateWithTimeIntervalSinceNow:3];
+    while (!forgotten && deadline.timeIntervalSinceNow > 0) {
+      [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    dispatch_sync(mz_db_queue(), ^{ count = mz_task_load(&stored, 1); });
+    if (!forgotten || count) return 9;
+    [gController endJevSession];
+    gController = nil;
+    printf("task-self-check ok: local-only panel, deep selection, user override, paste stages and forget\n");
+    return 0;
+  }
+}
+
+// Image fixtures pass through the real SQLite query and AppKit row filtering
+// without ever starting clipboard polling or contacting a service.
+int mz_app_image_self_check(bool (*seed)(const unsigned char *, size_t), void (*search)(const char *), bool *logged) {
+  @autoreleasepool {
+    mz_isolate_ui_checks(NO);
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    gController = [[MZAppController alloc] initWithCallbacks:(MZAppCallbacks){0}];
+    [gController buildPanel];
+    gController.filterMode = MZFilterModeImages;
+    NSData *red = mz_image_test_fixture(@"ERROR 503 Retry later", YES);
+    NSData *blue = mz_image_test_fixture(@"password = hunter123456", NO);
+    NSData *ticket = mz_image_test_fixture(nil, NO);
+    CGImageRef order = mz_image_thumbnail(mz_image_test_fixture(@"Order ID: 482190", YES), 1024);
+    if (!order) return 17;
+    BOOL labelMatched = mz_ocr_label_check(order);
+    CGImageRelease(order);
+    if (!labelMatched) return 18;
+    if (!seed(red.bytes, red.length) || !seed(blue.bytes, blue.length) || !seed(ticket.bytes, ticket.length)) return 1;
+    search("");
+    if (gController.allRows.count != 3) return 2;
+    for (MZRow *row in gController.allRows) {
+      NSData *data = mz_app_image_data(row.rowID, row.imageHash);
+      MZImageInfo *info = [MZImageInfo analyze:data];
+      if (info.scanFailed) {
+        fprintf(stderr, "image-self-check: Vision scan failed, no image uploaded. On Apple silicon use the native arm64 binary.\n");
+        return 16;
+      }
+      BOOL sensitive = row.rowID != 1;
+      if (info.canShare == sensitive || [info.text containsString:@"hunter"]) return 3;
+      CGImageRef thumb = mz_image_thumbnail(data, 720);
+      if (!thumb) return 4;
+      BOOL screened = mz_ocr_check_image(thumb, sensitive);
+      NSData *jpeg = mz_image_jpeg(thumb, 720);
+      CGImageRelease(thumb);
+      if (!screened) return 4;
+      CGImageRef decoded = mz_image_thumbnail(jpeg, 720);
+      if (!decoded) return 5;
+      BOOL sized = CGImageGetWidth(decoded) == 720 && CGImageGetHeight(decoded) == 280;
+      CGImageRelease(decoded);
+      if (!sized) return 5;
+      gController.imageIndex[row.imageHash] = info;
+    }
+    for (NSString *query in @[@"503", @"red error", @"\u7ea2\u8272\u62a5\u9519", @"today error"]) {
+      gController.searchField.stringValue = query;
+      search(query.UTF8String);
+      if (gController.selectedItem.rowID != 1 || gController.allRows.count != 3) return 6;
+    }
+    gController.searchField.stringValue = @"QR code";
+    search("QR code");
+    if (!gController.imageQuery.barcodeSearch || gController.rows.count != 1 || gController.selectedItem.rowID != 3) return 13;
+    gController.searchField.stringValue = @"server outage";
+    [gController updateSearchChrome];
+    search("server outage");
+    if (gController.rows.count) return 7;
+    gController.imageScores = @{@1: @0.87, @2: @0.2};
+    [gController applyCurrentFilterPreservingSelection:0];
+    if (gController.rows.count != 1 || gController.selectedItem.rowID != 1) return 8;
+    NSUInteger failures = 0;
+    mz_audit_clicks(gController.panel, @"Visual search", &failures);
+    if (failures) return 12;
+    search("stale");
+    if (gController.rows.count != 1) return 9;
+    // A bundled process has a destination ID. No paste callback is installed.
+    NSRunningApplication *app = NSRunningApplication.currentApplication;
+    if (app.bundleIdentifier.length) {
+      gController.previousFrontmostApp = app;
+      gController.jevSuggestedRowID = 1;
+      [gController performSelectedAction:MZ_APP_ACTION_PASTE hidesPanel:YES];
+      dispatch_sync(mz_db_queue(), ^{});
+      if (gController.jevSuggestedRowID != 0) return 14;
+      *logged = true;
+    }
+    gController.searchField.stringValue = @"yesterday";
+    search("yesterday");
+    if (gController.rows.count != 0) return 10;
+    if ([MZImageInfo analyze:[NSData data]].canShare) return 11;
+    gController.searchField.stringValue = @"";
+    mz_app_set_rows(NULL, 0, "", 0);
+    if (gController.imageIndex.count || gController.imageScores.count) return 15;
+    gController = nil;
+    printf("image-self-check ok: Vision, copy label, privacy, QR, resizing, SQLite recall, local and visual ranking\n");
+    return 0;
   }
 }
 
@@ -4796,11 +5419,30 @@ void mz_app_set_status_text(const char *text) {
   });
 }
 
-void mz_app_set_rows(const MZAppRow *rows, size_t count) {
+void mz_app_refresh_failed(uint64_t request) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (gController.pendingRefresh != request) return;
+    gController.pendingRefresh = 0;
+    [gController clearJevSuggestion];
+    NSBeep();
+  });
+}
+
+void mz_app_set_rows(const MZAppRow *rows, size_t count, const char *query, uint64_t request) {
   // Explicit pool: the first refresh runs before mz_app_run's pool exists, and
   // later calls arrive from the db queue where drain timing is unspecified.
   @autoreleasepool {
+    NSString *requested = [NSString stringWithUTF8String:query];
+    MZImageQuery *imageQuery = requested.length ? [[MZImageQuery alloc] initWithText:requested now:NSDate.date] : nil;
+    // Score the immutable OCR snapshot on the caller's DB queue. Main never
+    // waits on this work, even if the user types another query immediately.
+    NSDictionary *index = nil;
+    if (imageQuery) {
+      NSMutableDictionary *live = gController.imageIndex;
+      @synchronized (live) { index = [live copy]; }
+    }
     NSMutableArray<MZRow *> *copy = [NSMutableArray arrayWithCapacity:count];
+    NSMutableSet *hashes = [NSMutableSet set];
     for (size_t i = 0; i < count; i++) {
       MZRow *row = [MZRow new];
       row.rowID = rows[i].id;
@@ -4812,21 +5454,58 @@ void mz_app_set_rows(const MZAppRow *rows, size_t count) {
       row.contentKind = rows[i].content_kind;
       row.pinned = rows[i].pinned != 0;
       row.hasImage = rows[i].has_image != 0;
+      row.contentBytes = rows[i].content_bytes;
+      if (rows[i].content_hash) {
+        row.contentHash = [NSString stringWithUTF8String:rows[i].content_hash];
+        if (row.hasImage) row.imageHash = row.contentHash;
+        if (row.imageHash.length) [hashes addObject:row.imageHash];
+      }
+      row.needsImageMatch = rows[i].needs_image_match != 0;
       row.copyCount = rows[i].copy_count;
       row.sourceContext = mz_string_from_utf8_or_fallback(rows[i].source_context, @"");
+      if (row.imageHash && imageQuery) mz_score_image(row, imageQuery, index[row.imageHash]);
       [copy addObject:row];
     }
 
     mz_debug_log(@"set_rows count=%zu", count);
 
     void (^apply)(void) = ^{
+      if (!gController || gController.pendingRefresh != request) return;
+      NSString *current = gController.searchField.stringValue ?: @"";
+      if (![current isEqual:requested] &&
+          !([current lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 256 && requested.length && [current hasPrefix:requested])) return;
+      BOOL ask = request != 0;
+      MZIntentPlan *early = ask && !current.length && !gController.userDroveSelection ? gController.taskPlan : nil;
+      gController.pendingRefresh = 0;
+      [gController clearJevSuggestion];
+      gController.loadedQuery = current;
+      gController.imageQuery = imageQuery;
+      @synchronized (gController.imageIndex) {
+        for (NSString *hash in gController.imageIndex.allKeys) {
+          if (![hashes containsObject:hash]) [gController.imageIndex removeObjectForKey:hash];
+        }
+      }
       int64_t selectedRowID = 0;
       MZRow *selected = [gController selectedItem];
-      if (selected != nil) selectedRowID = selected.rowID;
+      if (selected && (!ask || gController.userDroveSelection)) selectedRowID = selected.rowID;
 
       [gController stampJevMarksOnRows:copy];
       gController.allRows = copy;
+      // Vision may have completed another image while these rows were built.
+      if (imageQuery) {
+        for (MZRow *row in copy) {
+          if (!row.imageHash) continue;
+          MZImageInfo *currentInfo = gController.imageIndex[row.imageHash];
+          if (currentInfo != index[row.imageHash]) mz_score_image(row, imageQuery, currentInfo);
+        }
+      }
+      [gController indexNextImage];
       [gController applyCurrentFilterPreservingSelection:selectedRowID];
+      if (mz_task_enabled() && !current.length) {
+        [[MZIntent shared] setHistory:[copy copy] images:[gController.imageIndex copy]];
+      }
+      if (early && early.pick && gController.filterMode == MZFilterModeAll) [gController applyTaskPlan:early];
+      if (ask) [gController scheduleJev];
       mz_debug_log(@"set_rows applied count=%lu selected=%lld",
                    (unsigned long)copy.count, selectedRowID);
     };
@@ -4875,6 +5554,7 @@ void mz_app_show_accessibility_alert(void) {
   // and offers a one-click jump to the Accessibility settings pane.
   dispatch_async(dispatch_get_main_queue(), ^{
     if (gController != nil) {
+      [gController endJevSession];
       [gController.panel orderOut:nil];
     }
     [NSApp activateIgnoringOtherApps:YES];

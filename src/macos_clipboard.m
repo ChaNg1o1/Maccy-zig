@@ -3,6 +3,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Foundation/Foundation.h>
 #import "macos_jev.h"
+#import "macos_intent.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -167,8 +168,7 @@ static int mz_clipboard_snapshot_once(MZSnapshot *out,
   out->change_count = [pasteboard changeCount];
 
   NSRunningApplication *frontmost = [[NSWorkspace sharedWorkspace] frontmostApplication];
-  out->source_bundle = mz_strdup_ns([frontmost bundleIdentifier]);
-  out->source_context = mz_strdup_ns(mz_clipboard_source_context(frontmost));
+  NSString *marker = nil;
 
   NSArray<NSPasteboardItem *> *items = [pasteboard pasteboardItems];
 
@@ -193,6 +193,21 @@ static int mz_clipboard_snapshot_once(MZSnapshot *out,
     }
   }
   if (out->has_maccy_marker || out->has_concealed_marker) return 0;
+  for (NSPasteboardItem *item in items) {
+    if (![item.types containsObject:kMZSourceMarkerType]) continue;
+    NSString *hint = [item stringForType:kMZSourceMarkerType];
+    if (hint.length && hint.length <= 180 &&
+        [hint rangeOfString:@"^[a-zA-Z0-9_-]+(?:[.][a-zA-Z0-9_-]+)+$" options:NSRegularExpressionSearch].location != NSNotFound) {
+      marker = hint;
+      break;
+    }
+  }
+  // Markers are hints, never authority to inspect another process.
+  NSDictionary *origin = mz_task_copy_context(frontmost, marker, out->change_count);
+  NSString *bundle = origin[@"app_bundle_id"] ?: marker ?: frontmost.bundleIdentifier;
+  out->source_bundle = mz_strdup_ns(bundle);
+  if ([bundle isEqual:frontmost.bundleIdentifier]) out->source_context = mz_strdup_ns(mz_clipboard_source_context(frontmost));
+  if (origin) out->task_source = (__bridge_retained void *)origin;
 
   for (NSPasteboardItem *item in items) {
     for (NSPasteboardType type in [item types]) {
@@ -251,7 +266,7 @@ int mz_clipboard_snapshot(MZSnapshot *out,
     }
     // Pasteboard kept churning; give up for this tick — the poller will pick
     // up the final state on the next changeCount tick.
-    return mz_clipboard_snapshot_once(out, enabled, max_blob_bytes) < 0 ? -1 : 0;
+    return -1;
   }
 }
 
@@ -261,10 +276,23 @@ int64_t mz_clipboard_change_count(void) {
   }
 }
 
+void mz_clipboard_stored(const MZSnapshot *snapshot, const uint8_t *hash, const char *title, int kind) {
+  @autoreleasepool {
+    NSDictionary *context = (__bridge NSDictionary *)snapshot->task_source;
+    NSString *key = [[NSString alloc] initWithBytes:hash length:64 encoding:NSASCIIStringEncoding];
+    NSString *preview = [NSString stringWithUTF8String:title];
+    if (!context || !key || !preview.length || mz_jev_looks_like_secret(preview)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (mz_task_enabled()) [[MZIntent shared] noteCopy:key title:preview kind:kind context:context];
+    });
+  }
+}
+
 void mz_clipboard_snapshot_free(MZSnapshot *snapshot) {
   if (snapshot == NULL) return;
   if (snapshot->source_bundle != NULL) free(snapshot->source_bundle);
   if (snapshot->source_context != NULL) free(snapshot->source_context);
+  if (snapshot->task_source) CFRelease(snapshot->task_source);
   for (size_t i = 0; i < snapshot->count; i++) {
     if (snapshot->blobs[i].type != NULL) free(snapshot->blobs[i].type);
     if (snapshot->blobs[i].data != NULL) free(snapshot->blobs[i].data);

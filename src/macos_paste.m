@@ -1,4 +1,5 @@
 #import "macos_paste.h"
+#import "macos_intent.h"
 #import <ApplicationServices/ApplicationServices.h>
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
@@ -19,7 +20,7 @@ static void mz_post_event_pair_to_pid(pid_t pid, CGEventRef down, CGEventRef up)
   if (up) CGEventPostToPid(pid, up);
 }
 
-static void mz_send_command_v_chord(pid_t fallback_pid, BOOL force_session_tap) {
+static void mz_send_command_v_chord(pid_t fallback_pid, BOOL force_session_tap, int64_t token) {
   CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
   if (!source) {
     NSLog(@"[MaccyZig] mz_post_command_v: CGEventSourceCreate failed");
@@ -59,6 +60,9 @@ static void mz_send_command_v_chord(pid_t fallback_pid, BOOL force_session_tap) 
           front.processIdentifier);
   }
 
+  if (token && cmdDown && cmdUp && vDown && vUp) {
+    [[MZIntent shared] advance:token stage:MZ_TASK_POSTED];
+  }
   if (cmdDown) CFRelease(cmdDown);
   if (vDown) CFRelease(vDown);
   if (vUp) CFRelease(vUp);
@@ -66,22 +70,23 @@ static void mz_send_command_v_chord(pid_t fallback_pid, BOOL force_session_tap) 
   CFRelease(source);
 }
 
-static void mz_activate_then_post_command_v(pid_t pid, NSUInteger attempt) {
+static void mz_activate_then_post_command_v(pid_t pid, NSUInteger attempt, int64_t token, NSInteger change) {
+  // Do not paste a different item if another copy raced the activation delay.
+  if (NSPasteboard.generalPasteboard.changeCount != change) return;
   if (pid <= 0) {
-    mz_send_command_v_chord(0, YES);
+    mz_send_command_v_chord(0, YES, token);
     return;
   }
 
   NSRunningApplication *target = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
   if (target == nil || target.isTerminated) {
-    NSLog(@"[MaccyZig] target pid=%d missing/terminated; using pid fallback", pid);
-    mz_send_command_v_chord(pid, NO);
+    NSLog(@"[MaccyZig] target pid=%d missing/terminated", pid);
     return;
   }
 
   NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
   if (front != nil && front.processIdentifier == pid) {
-    mz_send_command_v_chord(pid, YES);
+    mz_send_command_v_chord(pid, YES, token);
     return;
   }
 
@@ -97,13 +102,13 @@ static void mz_activate_then_post_command_v(pid_t pid, NSUInteger attempt) {
   // apps silently ignore the paste.
   if (attempt >= 32) {
     NSLog(@"[MaccyZig] target pid=%d did not become frontmost after retries; using pid fallback", pid);
-    mz_send_command_v_chord(pid, NO);
+    mz_send_command_v_chord(pid, NO, token);
     return;
   }
 
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.025 * NSEC_PER_SEC)),
                  dispatch_get_main_queue(), ^{
-    mz_activate_then_post_command_v(pid, attempt + 1);
+    mz_activate_then_post_command_v(pid, attempt + 1, token, change);
   });
 }
 
@@ -112,13 +117,14 @@ static void mz_activate_then_post_command_v(pid_t pid, NSUInteger attempt) {
 // run command-key menu handling for the active/key app. Instead, activate the
 // original app, wait until it is frontmost, then post a normal HID-level
 // command-v chord. PID posting remains as last-resort fallback.
-void mz_post_command_v_to_pid(int pid) {
+void mz_post_command_v_to_pid(int pid, int64_t token) {
+  NSInteger change = NSPasteboard.generalPasteboard.changeCount;
   // Wait until after the row mouseUp + panel orderOut churn, then start
   // polling/activation. This is still perceived as instant but avoids the
   // observed ~70ms Maccy reactivation bounce in AppKit logs.
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)),
                  dispatch_get_main_queue(), ^{
-    mz_activate_then_post_command_v((pid_t)pid, 0);
+    mz_activate_then_post_command_v((pid_t)pid, 0, token, change);
   });
 }
 
@@ -126,5 +132,9 @@ void mz_post_command_v_to_pid(int pid) {
 // Now unused on the auto-paste happy path but kept for the keyboard ⌘⏎
 // shortcut path which doesn't track a previous-frontmost PID.
 void mz_post_command_v(void) {
-  mz_post_command_v_to_pid(0);
+  mz_post_command_v_to_pid(0, 0);
+}
+
+void mz_task_written(int64_t token) {
+  dispatch_async(dispatch_get_main_queue(), ^{ [[MZIntent shared] advance:token stage:MZ_TASK_WRITTEN]; });
 }

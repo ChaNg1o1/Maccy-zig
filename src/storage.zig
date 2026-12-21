@@ -44,7 +44,7 @@ pub const Db = struct {
         return switch (key) {
             // Re-copying the same content should also refresh the source app,
             // otherwise the list keeps showing whichever app copied it first.
-            .update_duplicate => "UPDATE history_items SET last_copied_at=?1, copy_count=copy_count+1, app=COALESCE(NULLIF(?3,''), app) WHERE hash=?2;",
+            .update_duplicate => "UPDATE history_items SET last_copied_at=?1, copy_count=copy_count+1, source_context=NULL, app=COALESCE(NULLIF(?3,''), app) WHERE hash=?2;",
             .insert_history_item => "INSERT INTO history_items(hash,title,app,first_copied_at,last_copied_at,copy_count,content_kind) VALUES(?1,?2,?3,?4,?5,1,?6);",
             .insert_history_content => "INSERT INTO history_contents(item_id,type,value) VALUES(?1,?2,?3);",
             // id DESC tiebreaker matches the UI ordering so same-second rows
@@ -419,9 +419,14 @@ pub const Db = struct {
         try stepDone(stmt);
     }
 
-    pub fn writeItemToPasteboard(self: *Db, id: i64, plain_only: bool) !void {
-        const stmt = try self.prepare("SELECT type, value FROM history_contents WHERE item_id=?1 ORDER BY id ASC;");
+    pub fn writeItemToPasteboard(self: *Db, id: i64, plain_only: bool, expected_hash: ?[]const u8) !void {
+        const stmt = try self.prepare(
+            \\SELECT type, value FROM history_contents WHERE item_id=?1
+            \\ AND (?2 IS NULL OR EXISTS (SELECT 1 FROM history_items WHERE id=?1 AND hash=?2))
+            \\ ORDER BY id ASC;
+        );
         defer _ = sqlite.sqlite3_finalize(stmt);
+        if (expected_hash) |hash| try bindText(stmt, 2, hash);
         _ = sqlite.sqlite3_bind_int64(stmt, 1, id);
         const allocator = std.heap.page_allocator;
         var blobs = std.ArrayList(c.MZBlob).empty;
@@ -509,11 +514,12 @@ pub const Db = struct {
         };
     }
 
-    pub fn readImagePreview(self: *Db, id: i64, allocator: std.mem.Allocator) !?[]u8 {
+    pub fn readImagePreview(self: *Db, id: i64, hash: []const u8, allocator: std.mem.Allocator) !?[]u8 {
         const stmt = try self.prepare(
             \\SELECT value
             \\FROM history_contents
             \\WHERE item_id=?1
+            \\  AND EXISTS (SELECT 1 FROM history_items WHERE id=?1 AND hash=?2)
             \\  AND (
             \\    type LIKE '%png%' OR
             \\    type LIKE '%tiff%' OR
@@ -526,6 +532,7 @@ pub const Db = struct {
         );
         defer _ = sqlite.sqlite3_finalize(stmt);
         _ = sqlite.sqlite3_bind_int64(stmt, 1, id);
+        try bindText(stmt, 2, hash);
 
         return switch (sqlite.sqlite3_step(stmt)) {
             sqlite.SQLITE_ROW => blk: {
@@ -1175,9 +1182,16 @@ test "readImagePreview returns first image blob" {
     try std.testing.expect(try db.insertImported(&blobs, &hash, "image", "app", "", 1, 1, 1, .image));
     const item_id = try testFetchInt(&db, "SELECT id FROM history_items WHERE hash='iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii';");
 
-    const preview = (try db.readImagePreview(item_id, std.testing.allocator)).?;
+    const preview = (try db.readImagePreview(item_id, &hash, std.testing.allocator)).?;
     defer std.testing.allocator.free(preview);
     try std.testing.expectEqualStrings("jpeg-bytes", preview);
+
+    try db.clearAll();
+    const replacement = [_]u8{'r'} ** 64;
+    try std.testing.expect(try db.insertImported(&blobs, &replacement, "new", "app", "", 1, 1, 1, .image));
+    try std.testing.expectEqual(item_id, try testFetchInt(&db, "SELECT id FROM history_items WHERE title='new';"));
+    try std.testing.expectEqual(@as(?[]u8, null), try db.readImagePreview(item_id, &hash, std.testing.allocator));
+    try std.testing.expectError(error.NoPasteboardContent, db.writeItemToPasteboard(item_id, false, &hash));
 }
 
 test "extractHttpUrl returns null without link" {

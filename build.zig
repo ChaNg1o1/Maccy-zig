@@ -20,7 +20,9 @@ pub fn build(b: *std.Build) void {
     // but framework/include paths are used as-is (so pass the joined path).
     if (b.sysroot) |sysroot| {
         exe.root_module.addLibraryPath(.{ .cwd_relative = "/usr/lib" });
-        exe.root_module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "usr", "include" }) });
+        // Use the SDK's availability macros alongside its framework headers.
+        // -isystem puts Zig's older Darwin headers first on cross builds.
+        exe.root_module.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "usr", "include" }) });
         exe.root_module.addFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "System", "Library", "Frameworks" }) });
     }
     // -Wno-deprecated-declarations: when cross-compiling, SDK framework
@@ -33,6 +35,12 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addCSourceFile(.{ .file = b.path("src/macos_app.m"), .flags = &objc_flags });
     exe.root_module.addCSourceFile(.{ .file = b.path("src/macos_jev.m"), .flags = &objc_flags });
     exe.root_module.addCSourceFile(.{ .file = b.path("src/macos_ocr.m"), .flags = &objc_flags });
+    exe.root_module.addCSourceFile(.{ .file = b.path("src/macos_images.m"), .flags = &objc_flags });
+    exe.root_module.addCSourceFile(.{ .file = b.path("src/macos_intent.m"), .flags = &objc_flags });
+    exe.root_module.addCSourceFile(.{ .file = b.path("src/macos_context.m"), .flags = &objc_flags });
+    exe.root_module.linkFramework("NaturalLanguage", .{});
+    exe.root_module.linkFramework("ImageIO", .{});
+    exe.root_module.linkFramework("CoreImage", .{});
     exe.root_module.linkFramework("Cocoa", .{});
     exe.root_module.linkFramework("QuartzCore", .{});
     exe.root_module.linkFramework("ApplicationServices", .{});

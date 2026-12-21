@@ -3,12 +3,15 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <Vision/Vision.h>
 #import "macos_jev.h"
+#import "macos_images.h"
+#import "macos_app.h"
+#import "macos_intent.h"
 
 // Pinned, and identical everywhere: Vision loads a model per language set, and
 // each unseen set pays the ~12s load again. Measured on this machine:
 // ["zh-Hans","en-US"] warm = 154ms for an 800x300 box; ["en-US"] alone was a
 // cold 11s because it is a different model.
-static NSArray<NSString *> *mz_ocr_languages(void) {
+NSArray<NSString *> *mz_ocr_languages(void) {
   return @[ @"zh-Hans", @"en-US" ];
 }
 
@@ -63,14 +66,19 @@ static NSCondition *mz_ocr_state(void) {
   return condition;
 }
 static NSString *gOcrText = nil;
+static NSData *gOcrImage = nil;
+static VNFeaturePrintObservation *gOcrPrint = nil;
+static pid_t gOcrPid = 0;
 static NSUInteger gOcrGeneration = 0;
 static BOOL gOcrDone = YES;
 
-static void mz_ocr_store(NSUInteger generation, NSString *text) {
+static void mz_ocr_store(NSUInteger generation, NSString *text, NSData *jpeg, VNFeaturePrintObservation *print) {
   NSCondition *state = mz_ocr_state();
   [state lock];
   if (generation == gOcrGeneration) {
     gOcrText = [text copy];
+    gOcrImage = jpeg;
+    gOcrPrint = print;
     gOcrDone = YES;
     [state broadcast];
   }
@@ -86,6 +94,10 @@ NSString *mz_ocr_latest(void) {
 }
 
 NSString *mz_ocr_await(NSTimeInterval seconds) {
+  return mz_ocr_await_frame(0, seconds, NULL);
+}
+
+NSString *mz_ocr_await_frame(pid_t pid, NSTimeInterval seconds, NSData **jpeg) {
   NSCondition *state = mz_ocr_state();
   [state lock];
   NSUInteger generation = gOcrGeneration;
@@ -93,9 +105,19 @@ NSString *mz_ocr_await(NSTimeInterval seconds) {
   while (!gOcrDone && generation == gOcrGeneration) {
     if (![state waitUntilDate:deadline]) break;
   }
-  NSString *text = (generation == gOcrGeneration) ? gOcrText : nil;
+  BOOL current = generation == gOcrGeneration && (!pid || pid == gOcrPid);
+  NSString *text = current ? gOcrText : nil;
+  if (jpeg) *jpeg = current ? gOcrImage : nil;
   [state unlock];
   return text;
+}
+
+VNFeaturePrintObservation *mz_ocr_print_for_pid(pid_t pid) {
+  NSCondition *state = mz_ocr_state();
+  [state lock];
+  VNFeaturePrintObservation *print = pid == gOcrPid ? gOcrPrint : nil;
+  [state unlock];
+  return print;
 }
 
 void mz_ocr_cancel(void) {
@@ -103,9 +125,27 @@ void mz_ocr_cancel(void) {
   [state lock];
   gOcrGeneration += 1;
   gOcrText = nil;
+  gOcrImage = nil;
+  gOcrPrint = nil;
+  gOcrPid = 0;
   gOcrDone = YES;
   [state broadcast];
   [state unlock];
+}
+
+BOOL mz_ocr_state_self_check(void) {
+  mz_ocr_cancel();
+  NSUInteger old = gOcrGeneration;
+  mz_ocr_cancel();
+  gOcrPid = 42;
+  NSData *sample = [@"frame" dataUsingEncoding:NSUTF8StringEncoding];
+  mz_ocr_store(gOcrGeneration, @"test", sample, nil);
+  mz_ocr_store(old, @"stale", nil, nil);
+  NSData *jpeg = nil;
+  BOOL valid = [mz_ocr_await_frame(42, 0, &jpeg) isEqualToString:@"test"] && jpeg == sample;
+  valid &= mz_ocr_await_frame(43, 0, &jpeg) == nil && jpeg == nil;
+  mz_ocr_cancel();
+  return valid && !mz_ocr_await_frame(42, 0, &jpeg) && !jpeg;
 }
 
 #pragma mark - Permission
@@ -135,12 +175,16 @@ static void mz_ocr_keep_capture(CGImageRef image) {
   NSLock *lock = mz_ocr_image_lock();
   [lock lock];
   CGImageRef previous = gLastCapture;
-  gLastCapture = mz_jev_debug() ? CGImageRetain(image) : NULL;
+  gLastCapture = image && mz_jev_debug() ? CGImageRetain(image) : NULL;
   [lock unlock];
   if (previous != NULL) CGImageRelease(previous);
-  if (mz_jev_debug()) {
+  if (image && mz_jev_debug()) {
     mz_jev_log(@"ocr: captured %zux%zu", CGImageGetWidth(image), CGImageGetHeight(image));
   }
+}
+
+void mz_ocr_clear_debug_capture(void) {
+  mz_ocr_keep_capture(NULL);
 }
 
 CGImageRef mz_ocr_copy_last_capture(void) {
@@ -153,7 +197,7 @@ CGImageRef mz_ocr_copy_last_capture(void) {
 
 // `landing` is where in the image the paste will land, as a fraction of its
 // height measured from the top.
-static NSString *mz_ocr_recognise(CGImageRef image, CGFloat landing) {
+static NSString *mz_ocr_recognise(CGImageRef image, CGFloat landing, NSData **jpeg, VNFeaturePrintObservation **print) {
   if (image == NULL) return nil;
   NSDate *started = NSDate.date;
   VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
@@ -187,18 +231,44 @@ static NSString *mz_ocr_recognise(CGImageRef image, CGFloat landing) {
   request.recognitionLanguages = mz_ocr_languages();
   request.usesLanguageCorrection = YES;
   request.regionOfInterest = band;
-  if (![handler performRequests:@[ request ] error:NULL]) return nil;
+  NSError *error = nil;
+  if (![handler performRequests:@[ request ] error:&error]) {
+    mz_jev_log(@"ocr: text recognition failed (%@ %ld), withholding screen crop", error.domain, (long)error.code);
+    return nil;
+  }
 
+  BOOL share = jpeg != NULL || print != NULL;
   NSMutableArray<NSDictionary *> *lines = [NSMutableArray array];
   for (VNRecognizedTextObservation *observation in request.results) {
     NSString *string = [observation topCandidates:1].firstObject.string;
     if (string.length == 0) continue;
+    if (share && mz_jev_looks_like_secret(string)) share = NO;
     // Reported relative to the region of interest, not to the image.
     CGFloat from_top = 1.0 - (band.origin.y + CGRectGetMidY(observation.boundingBox) * band.size.height);
     [lines addObject:@{@"text": string, @"y": @(from_top), @"far": @(fabs(from_top - landing))}];
   }
   mz_jev_log(@"ocr: %lu text line(s) found, %lu nearest recognised in %.0fms", (unsigned long)detect.results.count,
              (unsigned long)lines.count, -started.timeIntervalSinceNow * 1000.0);
+
+  // Share only pixels covered by the scan. A barcode, credential or failed
+  // check blocks the entire image, independently of the redacted text path.
+  if (share) {
+    VNDetectBarcodesRequest *codes = [VNDetectBarcodesRequest new];
+    if ([handler performRequests:@[codes] error:NULL] && codes.results.count == 0) {
+      CGFloat h = CGImageGetHeight(image);
+      CGRect area = CGRectMake(0, (1 - CGRectGetMaxY(band)) * h, CGImageGetWidth(image), band.size.height * h);
+      CGImageRef crop = CGImageCreateWithImageInRect(image, area);
+      if (crop) {
+        if (jpeg) *jpeg = mz_image_jpeg(crop, 1120);
+        if (print) {
+          VNImageRequestHandler *visual = [[VNImageRequestHandler alloc] initWithCGImage:crop options:@{}];
+          VNGenerateImageFeaturePrintRequest *request = [VNGenerateImageFeaturePrintRequest new];
+          if ([visual performRequests:@[request] error:NULL]) *print = request.results.firstObject;
+        }
+        CGImageRelease(crop);
+      }
+    }
+  }
 
   // When there is more text than the budget, it is the lines farthest from the
   // landing line that go -- wherever in the box that line ended up -- and what
@@ -215,6 +285,13 @@ static NSString *mz_ocr_recognise(CGImageRef image, CGFloat landing) {
   if (kept.count == 0) return nil;
   [kept sortUsingDescriptors:@[ [NSSortDescriptor sortDescriptorWithKey:@"y" ascending:YES] ]];
   return [[kept valueForKey:@"text"] componentsJoinedByString:@"\n"];
+}
+
+BOOL mz_ocr_check_image(CGImageRef image, BOOL sensitive) {
+  NSData *jpeg = nil;
+  VNFeaturePrintObservation *print = nil;
+  NSString *text = mz_ocr_recognise(image, 0.5, &jpeg, &print);
+  return text.length && (sensitive ? !jpeg && !print : jpeg.length > 0 && print != nil);
 }
 
 void mz_ocr_prewarm(void) {
@@ -237,7 +314,7 @@ void mz_ocr_prewarm(void) {
                    withAttributes:@{NSFontAttributeName: [NSFont systemFontOfSize:22],
                                     NSForegroundColorAttributeName: NSColor.blackColor}];
       [NSGraphicsContext restoreGraphicsState];
-      (void)mz_ocr_recognise(rep.CGImage, 1.0);
+      (void)mz_ocr_recognise(rep.CGImage, 1.0, NULL, NULL);
     });
   });
 }
@@ -339,6 +416,99 @@ static SCWindow *mz_ocr_target_window(NSArray<SCWindow *> *windows, pid_t pid, C
   return target ?: mz_ocr_frontmost(front_to_back, ^BOOL(SCWindow *window) { return window.windowLayer == 0; });
 }
 
+// A copied value must identify a single visible occurrence. Prefer a prefix
+// from that line, then a nearby left-hand label or a header directly above it.
+static NSString *mz_copy_label_in_image(CGImageRef image, NSString *value) {
+  VNRecognizeTextRequest *ocr = [VNRecognizeTextRequest new];
+  ocr.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+  ocr.recognitionLanguages = mz_ocr_languages();
+  VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+  if (![handler performRequests:@[ocr] error:NULL]) return nil;
+  VNRecognizedTextObservation *match = nil;
+  NSString *prefix = nil;
+  for (VNRecognizedTextObservation *line in ocr.results) {
+    NSString *text = [line topCandidates:1].firstObject.string;
+    if (!text.length) continue;
+    if (mz_jev_looks_like_secret(text)) return nil;
+    NSRange range = [text rangeOfString:value options:NSCaseInsensitiveSearch];
+    if (range.location == NSNotFound) continue;
+    if (match || [text rangeOfString:value options:NSBackwardsSearch | NSCaseInsensitiveSearch].location != range.location) return nil;
+    if (NSMaxRange(range) != text.length) return nil;
+    if (range.location > 0 && [NSCharacterSet.alphanumericCharacterSet characterIsMember:[text characterAtIndex:range.location - 1]]) return nil;
+    match = line;
+    prefix = [[text substringToIndex:range.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  }
+  if (!match) return nil;
+  if (prefix.length) return prefix.length <= 80 ? prefix : nil;
+  CGRect box = match.boundingBox;
+  CGFloat best = CGFLOAT_MAX;
+  NSString *label = nil;
+  for (VNRecognizedTextObservation *line in ocr.results) {
+    if (line == match) continue;
+    CGRect candidate = line.boundingBox;
+    CGFloat dy = CGRectGetMidY(candidate) - CGRectGetMidY(box);
+    CGFloat gap = CGRectGetMinX(box) - CGRectGetMaxX(candidate);
+    CGFloat dx = fabs(CGRectGetMinX(candidate) - CGRectGetMinX(box));
+    BOOL left = fabs(dy) < box.size.height && gap >= 0 && gap < 0.5;
+    BOOL above = dy > 0 && dy < 0.55 && dx < 0.15;
+    if (!left && !above) continue;
+    CGFloat distance = left ? gap + fabs(dy) : dy + dx;
+    NSString *text = [line topCandidates:1].firstObject.string;
+    if (text.length && text.length <= 80 && distance < best) {
+      best = distance;
+      label = text;
+    }
+  }
+  return label;
+}
+
+BOOL mz_ocr_label_check(CGImageRef image) {
+  NSString *label = mz_copy_label_in_image(image, @"482190");
+  return [label.lowercaseString containsString:@"order"] && !mz_copy_label_in_image(image, @"82190");
+}
+
+static BOOL mz_copy_still_current(pid_t pid, NSInteger change) {
+  return mz_task_copy_labels() && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid &&
+         NSPasteboard.generalPasteboard.changeCount == change;
+}
+
+void mz_ocr_copy_label(pid_t pid, NSInteger change, CGRect selection, NSString *value, void (^done)(NSString *)) {
+  if (!mz_copy_still_current(pid, change) || !mz_ocr_permitted() || !AXIsProcessTrusted()) { done(nil); return; }
+  if (CGRectIsNull(selection)) {
+    NSPoint mouse = NSEvent.mouseLocation;
+    selection = CGRectMake(mouse.x, NSMaxY(NSScreen.screens.firstObject.frame) - mouse.y, 1, 1);
+  }
+  CGPoint point = CGPointMake(CGRectGetMidX(selection), CGRectGetMidY(selection));
+  [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+                       completionHandler:^(SCShareableContent *content, NSError *error) {
+    SCWindow *window = mz_ocr_target_window(content.windows, pid, selection);
+    SCDisplay *display = nil;
+    for (SCDisplay *candidate in content.displays) if (CGRectContainsPoint(candidate.frame, point)) display = candidate;
+    if (!window || !display || !CGRectContainsPoint(window.frame, point) || !mz_copy_still_current(pid, change)) {
+      done(nil);
+      return;
+    }
+    CGRect box = CGRectIntersection(CGRectMake(point.x - 420, point.y - 160, 690, 220),
+                                    CGRectIntersection(display.frame, window.frame));
+    if (CGRectIsEmpty(box)) { done(nil); return; }
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display includingWindows:@[window]];
+    SCStreamConfiguration *config = [SCStreamConfiguration new];
+    config.sourceRect = CGRectOffset(box, -display.frame.origin.x, -display.frame.origin.y);
+    config.width = (size_t)(box.size.width * 2);
+    config.height = (size_t)(box.size.height * 2);
+    config.showsCursor = NO;
+    [SCScreenshotManager captureImageWithFilter:filter configuration:config completionHandler:^(CGImageRef image, NSError *failure) {
+      if (!image || !mz_copy_still_current(pid, change)) { done(nil); return; }
+      CGImageRef copy = CGImageRetain(image);
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *label = mz_task_copy_labels() ? mz_copy_label_in_image(copy, value) : nil;
+        CGImageRelease(copy);
+        done(label);
+      });
+    }];
+  }];
+}
+
 void mz_ocr_begin(pid_t pid) {
   mz_ocr_cancel();
   if (pid <= 0) { mz_jev_log(@"ocr: skipped, no target pid"); return; }
@@ -349,6 +519,9 @@ void mz_ocr_begin(pid_t pid) {
   mz_jev_log(@"ocr: starting for pid %d", pid);
   NSCondition *state = mz_ocr_state();
   [state lock];
+  gOcrPid = pid;
+  BOOL share = mz_jev_enabled() && mz_jev_screen_image() && AXIsProcessTrusted();
+  BOOL compare = mz_task_enabled() && AXIsProcessTrusted();
   gOcrDone = NO;  // a capture is now in flight; mz_ocr_await may wait for it
   NSUInteger generation = gOcrGeneration;
   [state unlock];
@@ -360,7 +533,7 @@ void mz_ocr_begin(pid_t pid) {
 
   // Asking the app where the field and caret are, and asking the window server
   // what is on screen, are independent; neither waits for the other.
-  __block MZJevPasteTarget paste = {CGRectNull, CGRectNull};
+  __block MZJevPasteTarget paste = {CGRectNull, CGRectNull, NO};
   dispatch_group_t located = dispatch_group_create();
   dispatch_group_async(located, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     paste = mz_jev_paste_target(pid);
@@ -371,12 +544,12 @@ void mz_ocr_begin(pid_t pid) {
                                                completionHandler:^(SCShareableContent *content, NSError *error) {
     // Bounded by the Accessibility messaging timeout.
     dispatch_group_wait(located, DISPATCH_TIME_FOREVER);
-    if (content == nil) { mz_ocr_store(generation, nil); return; }
+    if (content == nil || paste.secure) { mz_ocr_store(generation, nil, nil, nil); return; }
     CGRect landing = !CGRectIsNull(paste.caret) ? paste.caret : paste.field;
     SCWindow *target = mz_ocr_target_window(content.windows, pid, landing);
     if (target == nil) {
       mz_jev_log(@"ocr: no capturable window for pid %d", pid);
-      mz_ocr_store(generation, nil);
+      mz_ocr_store(generation, nil, nil, nil);
       return;
     }
     CGRect frame = target.frame;
@@ -400,10 +573,15 @@ void mz_ocr_begin(pid_t pid) {
     // A window can hang off the edge of its display; the landing line keeps
     // its place on screen while the box around it shrinks.
     CGFloat landing_y = CGRectGetMinY(box) + landing_in_box * box.size.height;
-    box = display != nil ? CGRectIntersection(box, display.frame) : CGRectNull;
-    if (application == nil || CGRectIsNull(box) || box.size.width < kMZOcrMinWidth || box.size.height < kMZOcrMinHeight) {
+    if (display == nil || application == nil) {
+      mz_jev_log(@"ocr: no matching display or owning application");
+      mz_ocr_store(generation, nil, nil, nil);
+      return;
+    }
+    box = CGRectIntersection(box, display.frame);
+    if (CGRectIsNull(box) || box.size.width < kMZOcrMinWidth || box.size.height < kMZOcrMinHeight) {
       mz_jev_log(@"ocr: the window is not on a display that can be read");
-      mz_ocr_store(generation, nil);
+      mz_ocr_store(generation, nil, nil, nil);
       return;
     }
     landing_in_box = MIN(MAX((landing_y - CGRectGetMinY(box)) / box.size.height, 0.0), 1.0);
@@ -424,13 +602,21 @@ void mz_ocr_begin(pid_t pid) {
                               completionHandler:^(CGImageRef image, NSError *shotError) {
       if (image == NULL) {
         mz_jev_log(@"ocr: capture failed: %@", shotError.localizedDescription ?: @"no image");
-        mz_ocr_store(generation, nil);
+        mz_ocr_store(generation, nil, nil, nil);
         return;
       }
-      mz_ocr_keep_capture(image);
       CGImageRef retained = CGImageRetain(image);
       dispatch_async(mz_ocr_queue(), ^{
-        mz_ocr_store(generation, mz_ocr_recognise(retained, landing_in_box));
+        [state lock];
+        BOOL current = generation == gOcrGeneration;
+        if (current) mz_ocr_keep_capture(retained);
+        [state unlock];
+        if (current) {
+          NSData *jpeg = nil;
+          VNFeaturePrintObservation *print = nil;
+          NSString *text = mz_ocr_recognise(retained, landing_in_box, share ? &jpeg : NULL, compare ? &print : NULL);
+          mz_ocr_store(generation, text, jpeg, print);
+        }
         CGImageRelease(retained);
       });
     }];

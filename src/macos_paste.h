@@ -1,4 +1,5 @@
 #pragma once
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -12,7 +13,8 @@ void mz_post_command_v(void);
 /// AppKit's mouseUp handling tends to reassert Maccy as frontmost between
 /// "panel hidden" and "key event posted".
 /// pid <= 0 falls back to mz_post_command_v's frontmost-route behavior.
-void mz_post_command_v_to_pid(int pid);
+void mz_post_command_v_to_pid(int pid, int64_t token);
+void mz_task_written(int64_t token);
 
 #ifdef __cplusplus
 }

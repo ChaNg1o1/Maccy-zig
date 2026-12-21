@@ -1,6 +1,7 @@
 const std = @import("std");
 const capture_service = @import("capture_service.zig");
 const storage = @import("storage.zig");
+const task_store = @import("task_store.zig");
 const c = @cImport({
     @cInclude("sqlite3.h");
     @cInclude("stdio.h");
@@ -71,9 +72,26 @@ pub fn main(init: std.process.Init) !void {
         try cmdApp(std.heap.c_allocator, cfg);
         return;
     }
+    if (std.mem.startsWith(u8, args[1], "chrome-extension://")) {
+        if (mz_task_bridge_main(args[1].ptr) != 0) return error.InvalidBridgeMessage;
+        return;
+    }
+    if (std.mem.eql(u8, args[1], "context")) {
+        if (args.len != 3 or mz_task_bridge_main(args[2].ptr) != 0) return error.ContextNotAccepted;
+        return;
+    }
+    if (std.mem.eql(u8, args[1], "task-self-check")) {
+        if (mz_task_self_check() != 0) return error.TaskSelfCheckFailed;
+        try fixtureSelfCheck(false);
+        return;
+    }
     if (std.mem.eql(u8, args[1], "ocr-check")) {
         // Times the screen-reading fallback: model load, then per-capture cost.
         if (mz_ocr_self_check() != 0) return error.OcrCheckFailed;
+        return;
+    }
+    if (std.mem.eql(u8, args[1], "image-self-check")) {
+        try fixtureSelfCheck(true);
         return;
     }
     if (std.mem.eql(u8, args[1], "ui-self-check")) {
@@ -116,6 +134,10 @@ pub fn main(init: std.process.Init) !void {
         try cmdStats(cfg.db_path);
     } else if (std.mem.eql(u8, cmd, "list")) {
         try cmdList(cfg.db_path);
+    } else if (std.mem.eql(u8, cmd, "task-report")) {
+        try cmdTaskReport(cfg.db_path, g_eval_limit);
+    } else if (std.mem.eql(u8, cmd, "jev-report")) {
+        try cmdJevReport(cfg.db_path, g_eval_limit);
     } else if (std.mem.eql(u8, cmd, "jev-eval")) {
         try cmdJevEval(cfg.db_path, g_eval_limit);
     } else if (std.mem.eql(u8, cmd, "bench")) {
@@ -126,6 +148,8 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
+extern fn mz_task_self_check() c_int;
+extern fn mz_task_bridge_main(mode: [*:0]const u8) c_int;
 extern fn mz_jev_self_check() c_int;
 extern fn mz_jev_print_context(delay_seconds: c_int) c_int;
 
@@ -267,6 +291,137 @@ fn cmdJevEval(db_path: []const u8, limit: usize) !void {
     std.debug.print("  input tokens per request: {d}\n", .{@divTrunc(tokens, replayed)});
 }
 
+const JevReport = struct {
+    requests: usize = 0,
+    answered: usize = 0,
+    paired: usize = 0,
+    shown: usize = 0,
+    text_hits: usize = 0,
+    visual_hits: usize = 0,
+    text_wrong_moves: usize = 0,
+    visual_wrong_moves: usize = 0,
+    tokens: i64 = 0,
+    p50: i64 = 0,
+    p95: i64 = 0,
+};
+
+fn jevReport(db: *Db, limit: usize) !JevReport {
+    const stmt = try db.prepare(
+        \\WITH recent AS (
+        \\  SELECT chosen_item_id, suggested_item_id, json_extract(sample_json, '$.live') AS live
+        \\  FROM jev_samples WHERE json_valid(sample_json)
+        \\    AND json_extract(sample_json, '$.live.images') > 0
+        \\  ORDER BY id DESC LIMIT ?1
+        \\)
+        \\SELECT chosen_item_id, suggested_item_id, json_extract(live, '$.default'),
+        \\       json_extract(live, '$.text'), json_extract(live, '$.visual'),
+        \\       json_extract(live, '$.milliseconds'), json_extract(live, '$.tokens')
+        \\FROM recent ORDER BY 6;
+    );
+    defer _ = sqlite.sqlite3_finalize(stmt);
+    _ = sqlite.sqlite3_bind_int64(stmt, 1, @intCast(@min(limit, Db.max_jev_samples)));
+    var report: JevReport = .{};
+    var latency: [Db.max_jev_samples]i64 = undefined;
+    while (try storage.stepRow(stmt)) {
+        report.requests += 1;
+        if (sqlite.sqlite3_column_type(stmt, 5) == sqlite.SQLITE_NULL) continue;
+        latency[report.answered] = sqlite.sqlite3_column_int64(stmt, 5);
+        report.answered += 1;
+        report.tokens += sqlite.sqlite3_column_int64(stmt, 6);
+        if (sqlite.sqlite3_column_int64(stmt, 1) > 0) report.shown += 1;
+        if (sqlite.sqlite3_column_type(stmt, 3) == sqlite.SQLITE_NULL or
+            sqlite.sqlite3_column_type(stmt, 4) == sqlite.SQLITE_NULL) continue;
+        const chosen = sqlite.sqlite3_column_int64(stmt, 0);
+        const initial = sqlite.sqlite3_column_int64(stmt, 2);
+        const text = sqlite.sqlite3_column_int64(stmt, 3);
+        const visual = sqlite.sqlite3_column_int64(stmt, 4);
+        if (initial <= 0) continue;
+        report.paired += 1;
+        report.text_hits += @intFromBool((if (text == 0) initial else text) == chosen);
+        report.visual_hits += @intFromBool((if (visual == 0) initial else visual) == chosen);
+        report.text_wrong_moves += @intFromBool(text > 0 and text != initial and text != chosen);
+        report.visual_wrong_moves += @intFromBool(visual > 0 and visual != initial and visual != chosen);
+    }
+    if (report.answered > 0) {
+        report.p50 = latency[(report.answered - 1) / 2];
+        report.p95 = latency[(report.answered * 95 - 1) / 100];
+    }
+    return report;
+}
+
+fn cmdTaskReport(path: []const u8, limit: usize) !void {
+    var db = try Db.open(path);
+    defer db.close();
+    var events: [c.MZ_TASK_MAX_EVENTS]task_store.Event = undefined;
+    const count = try task_store.load(&db, &events);
+    var chosen: usize = 0;
+    var written: usize = 0;
+    var posted: usize = 0;
+    var observed: usize = 0;
+    var corrections: usize = 0;
+    var deep: usize = 0;
+    var sequence: usize = 0;
+    for (events[0..count]) |event| {
+        if (chosen >= limit) break;
+        if (event.stage == c.MZ_TASK_COPY) continue;
+        chosen += 1;
+        written += @intFromBool(event.stage >= c.MZ_TASK_WRITTEN);
+        posted += @intFromBool(event.stage >= c.MZ_TASK_POSTED);
+        observed += @intFromBool(event.stage >= c.MZ_TASK_OBSERVED);
+        corrections += @intFromBool(event.rejected > 0);
+        deep += @intFromBool(event.rank >= 12);
+        sequence += @intFromBool(event.previous > 0);
+    }
+    std.debug.print("Local task choices: {d}, written: {d}, shortcut posted: {d}, text insertion observed: {d}\n", .{
+        chosen, written, posted, observed,
+    });
+    std.debug.print("Below first 12: {d}, in sequence: {d}, overrides or quick corrections: {d}\n", .{ deep, sequence, corrections });
+    std.debug.print("Unobservable insertions include images and applications without accessible text ranges.\n", .{});
+}
+
+fn cmdJevReport(path: []const u8, limit: usize) !void {
+    var db = try Db.open(path);
+    defer db.close();
+    const r = try jevReport(&db, limit);
+    std.debug.print("Image requests with a recorded paste: {d}. Answered before paste: {d}. Shown: {d}.\n", .{ r.requests, r.answered, r.shown });
+    if (r.answered == 0) return;
+    std.debug.print("Response P50 {d} ms, P95 {d} ms. Input tokens: {d} (includes text retries).\n", .{ r.p50, r.p95, r.tokens });
+    std.debug.print("Same-request pairs: {d}. Ending on pasted item: text {d}, visual {d}. Wrong moves: text {d}, visual {d}.\n", .{
+        r.paired, r.text_hits, r.visual_hits, r.text_wrong_moves, r.visual_wrong_moves,
+    });
+    std.debug.print("Displayed suggestions can influence which item is pasted.\n", .{});
+}
+
+test "visual report compares paired decisions, keeps late requests and counts actual displacements" {
+    var db = try Db.open(":memory:");
+    defer db.close();
+    try db.migrate();
+    try db.recordJevSample("app", 1, 0, 0, "{}");
+    try db.recordJevSample("app", 1, 0, 0,
+        \\{"live":{"images":1,"default":1}}
+    );
+    try db.recordJevSample("app", 1, 0, 2,
+        \\{"live":{"images":2,"default":1,"text":0,"visual":2,"milliseconds":910,"tokens":1500}}
+    );
+    try db.recordJevSample("app", 2, 1, 2,
+        \\{"live":{"images":1,"default":1,"text":1,"visual":2,"milliseconds":230,"tokens":1100}}
+    );
+    const r = try jevReport(&db, 10);
+    try std.testing.expectEqual(JevReport{
+        .requests = 3,
+        .answered = 2,
+        .shown = 2,
+        .paired = 2,
+        .tokens = 2600,
+        .text_hits = 1,
+        .visual_hits = 1,
+        .visual_wrong_moves = 1,
+        .p50 = 230,
+        .p95 = 910,
+    }, r);
+    try std.testing.expectEqual(@as(usize, 1), (try jevReport(&db, 1)).paired);
+}
+
 fn evalFetchInt(db: *Db, sql: [:0]const u8) !i64 {
     const stmt = try db.prepare(sql);
     defer _ = sqlite.sqlite3_finalize(stmt);
@@ -285,6 +440,61 @@ fn mean(sum: f64, n: i64) f64 {
 }
 extern fn mz_ocr_self_check() c_int;
 extern fn mz_app_ui_self_check() c_int;
+extern fn mz_app_task_self_check(search: *const fn ([*c]const u8) callconv(.c) void) c_int;
+extern fn mz_app_image_self_check(
+    seed: *const fn ([*]const u8, usize) callconv(.c) bool,
+    search: *const fn ([*c]const u8) callconv(.c) void,
+    logged: *bool,
+) c_int;
+
+fn seedImage(bytes: [*]const u8, len: usize) callconv(.c) bool {
+    const db = g_app_db orelse return false;
+    const blobs = [_]BlobView{.{ .ty = "public.png", .data = bytes[0..len] }};
+    const hash = capture_service.computeHashHex(&blobs);
+    return db.insertImported(&blobs, &hash, "[image]", "com.example.Fixture", "", 1, nowUnix(), 1, .image) catch false;
+}
+
+fn fixtureSearch(query: [*c]const u8) callconv(.c) void {
+    appOnSearch(query, 0);
+}
+
+fn fixtureSelfCheck(images: bool) !void {
+    var db = try Db.open(":memory:");
+    defer db.close();
+    try db.migrate();
+    g_app_db = &db;
+    g_app_allocator = std.heap.c_allocator;
+    defer {
+        if (g_refresh_stmt) |stmt| _ = sqlite.sqlite3_finalize(stmt);
+        g_refresh_stmt = null;
+        g_app_db = null;
+    }
+    if (!images) {
+        for (1..33) |i| {
+            const text = if (i == 1) "avery@example.org" else "Meeting notes";
+            const hash = [_]u8{@as(u8, @intCast(64 + i))} ** 64;
+            _ = try db.insertImported(&.{}, &hash, text, "com.example.Source", "", 1, @intCast(i), 1, .text);
+        }
+        const check = mz_app_task_self_check(fixtureSearch);
+        if (check != 0) {
+            std.debug.print("task panel check failed at step {d}\n", .{check});
+            return error.TaskSelfCheckFailed;
+        }
+        if (try evalFetchInt(&db, "SELECT COUNT(*) FROM history_items;") != 32) return error.TaskHistoryLost;
+        return;
+    }
+    var logged = false;
+    const result = mz_app_image_self_check(seedImage, fixtureSearch, &logged);
+    if (result != 0) {
+        std.debug.print("image-self-check failed at step {d}\n", .{result});
+        return error.ImageSelfCheckFailed;
+    }
+    if (logged) {
+        const count = try evalFetchInt(&db, "SELECT COUNT(*) FROM paste_events WHERE item_id=1 AND was_suggested=1 AND row_rank=0;");
+        if (count != 1) return error.PasteLogCheckFailed;
+        std.debug.print("image-self-check ok: recommendation recorded before hide\n", .{});
+    }
+}
 
 fn usage() void {
     std.debug.print(
@@ -296,10 +506,15 @@ fn usage() void {
         \\  list                 Show recent stored history rows
         \\  stats                Show SQLite/blob size profile
         \\  bench                Insert synthetic fixture rows for storage profiling
+        \\  task-report          Local learning and paste outcomes offline (--limit N)
+        \\  task-self-check      Check local task recall, preferences and privacy offline
+        \\  context zed|shell    Submit a local hint from an enabled integration
         \\  jev-self-check       Offline check of the Jev suggestion logic
+        \\  image-self-check     Check Vision, local search and thumbnails on synthetic data
         \\  ui-self-check        Check that every control in the app's windows can be clicked
         \\  ocr-check            Time the screen-reading fallback used by Jev
-        \\  jev-eval             Replay recorded pastes against Jev and score it (--limit N)
+        \\  jev-report           Compare recorded visual and text decisions offline (--limit N)
+        \\  jev-eval             Replay text samples against the live service (--limit N, billed)
         \\  jev-context          Show what Jev is told about the focused field (3 s delay)
         \\
         \\Options:
@@ -628,6 +843,14 @@ fn cmdBench(allocator: std.mem.Allocator, cfg: Config) !void {
     std.debug.print("bench complete db={s} total_rows={d}\n", .{ cfg.db_path, row_total });
 }
 
+test "local task recall, context boundaries, corrections and sequences" {
+    try std.testing.expectEqual(@as(c_int, 0), mz_task_self_check());
+}
+
+test "Jev validates text and image requests, response gates and session isolation offline" {
+    try std.testing.expectEqual(@as(c_int, 0), mz_jev_self_check());
+}
+
 test "escapeLikeQuery escapes wildcards and backslashes" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("100\\%", escapeLikeQuery("100%", &buf));
@@ -662,7 +885,7 @@ fn fuzzTitleSanitizer(context: void, smith: *std.testing.Smith) !void {
 
 var g_app_db: ?*Db = null;
 var g_app_allocator: ?std.mem.Allocator = null;
-var g_app_query: [256]u8 = [_]u8{0} ** 256;
+var g_app_query: [256:0]u8 = @splat(0);
 var g_app_query_len: usize = 0;
 var g_app_last_change: i64 = -1;
 var g_app_max_items: i64 = 500;
@@ -781,7 +1004,7 @@ fn appOnPoll() callconv(.c) void {
     };
 }
 
-fn appOnSearch(query: [*c]const u8) callconv(.c) void {
+fn appOnSearch(query: [*c]const u8, request: u64) callconv(.c) void {
     const q = if (query != null) std.mem.span(query) else "";
     var n = @min(q.len, g_app_query.len);
     // Never cut a multi-byte character in half at the cap — SQLite LIKE on
@@ -790,13 +1013,14 @@ fn appOnSearch(query: [*c]const u8) callconv(.c) void {
     @memset(&g_app_query, 0);
     @memcpy(g_app_query[0..n], q[0..n]);
     g_app_query_len = n;
-    appRefreshRows() catch |err| {
+    appRefreshRowsForRequest(request) catch |err| {
+        if (request != 0) c.mz_app_refresh_failed(request);
         std.debug.print("appRefreshRows (search) failed: {s}\n", .{@errorName(err)});
     };
 }
 
 fn appOnSelect(id: i64, paste: c_int, target_pid: c_int) callconv(.c) void {
-    appWriteSelection(id, false, paste != 0, target_pid) catch return;
+    appWriteSelection(id, false, paste != 0, target_pid, null, 0) catch return;
 }
 
 fn appOnMaxItemsChange(max_items: i64) callconv(.c) void {
@@ -814,12 +1038,13 @@ fn appOnMaxItemsChange(max_items: i64) callconv(.c) void {
     }
 }
 
-fn appOnAction(action: c.MZAppAction, row_id: i64, target_pid: c_int) callconv(.c) void {
+fn appOnAction(action: c.MZAppAction, row_id: i64, target_pid: c_int, expected: ?[*:0]const u8, token: i64) callconv(.c) void {
+    const hash = if (expected) |ptr| std.mem.span(ptr) else null;
     if (g_app_db) |db| {
         switch (action) {
-            c.MZ_APP_ACTION_COPY => appWriteSelection(row_id, false, false, 0) catch return,
-            c.MZ_APP_ACTION_PASTE => appWriteSelection(row_id, false, true, target_pid) catch return,
-            c.MZ_APP_ACTION_PASTE_PLAIN => appWriteSelection(row_id, true, true, target_pid) catch return,
+            c.MZ_APP_ACTION_COPY => appWriteSelection(row_id, false, false, 0, hash, 0) catch return,
+            c.MZ_APP_ACTION_PASTE => appWriteSelection(row_id, false, true, target_pid, hash, token) catch return,
+            c.MZ_APP_ACTION_PASTE_PLAIN => appWriteSelection(row_id, true, true, target_pid, hash, token) catch return,
             c.MZ_APP_ACTION_REVEAL => appRevealSelection(row_id) catch return,
             c.MZ_APP_ACTION_TOGGLE_PIN => {
                 _ = db.togglePin(row_id) catch return;
@@ -890,9 +1115,9 @@ fn appPollClipboard() !void {
     }
 }
 
-fn appWriteSelection(id: i64, plain_only: bool, paste_after: bool, target_pid: c_int) !void {
+fn appWriteSelection(id: i64, plain_only: bool, paste_after: bool, target_pid: c_int, expected_hash: ?[]const u8, token: i64) !void {
     const db = g_app_db orelse return;
-    db.writeItemToPasteboard(id, plain_only) catch |err| {
+    db.writeItemToPasteboard(id, plain_only, expected_hash) catch |err| {
         // The row may have been pruned since the UI snapshot, or "paste as
         // plain text" hit an image-only item. The panel is already hidden at
         // this point, so at least make the failure audible.
@@ -900,6 +1125,7 @@ fn appWriteSelection(id: i64, plain_only: bool, paste_after: bool, target_pid: c
         c.mz_app_beep();
         return err;
     };
+    if (token != 0) c.mz_task_written(token);
     const ax_trusted = c.mz_ax_is_trusted(0) != 0;
     std.debug.print(
         "appWriteSelection rowID={d} plain={any} paste_after={any} ax_trusted={any} target_pid={d}\n",
@@ -921,7 +1147,7 @@ fn appWriteSelection(id: i64, plain_only: bool, paste_after: bool, target_pid: c
             c.mz_app_show_accessibility_alert();
             return;
         }
-        c.mz_post_command_v_to_pid(target_pid);
+        c.mz_post_command_v_to_pid(target_pid, token);
     }
 }
 
@@ -950,6 +1176,10 @@ fn escapeLikeQuery(query: []const u8, buf: []u8) []const u8 {
 }
 
 fn appRefreshRows() !void {
+    return appRefreshRowsForRequest(0);
+}
+
+fn appRefreshRowsForRequest(request: u64) !void {
     const db = g_app_db orelse return;
     const allocator = g_app_allocator orelse std.heap.page_allocator;
     var rows = std.ArrayList(c.MZAppRow).empty;
@@ -986,9 +1216,13 @@ fn appRefreshRows() !void {
             \\       COALESCE(pin_order, 0) AS pin_order,
             \\       content_kind=?2 AS has_image,
             \\       content_kind,
-            \\       COALESCE(source_context, '')
+            \\       COALESCE(source_context, ''),
+            \\       hash,
+            \\       (?1 = '' OR title LIKE '%' || ?1 || '%' ESCAPE '\' OR app LIKE '%' || ?1 || '%' ESCAPE '\') AS literal_match,
+            \\       CASE WHEN ?7 THEN (SELECT COALESCE(MAX(CASE WHEN type='public.utf8-plain-text' THEN length(value) END),
+            \\          MAX(length(value))) FROM history_contents WHERE item_id=history_items.id) ELSE 0 END
             \\FROM history_items
-            \\WHERE (?1 = '' OR title LIKE '%' || ?1 || '%' ESCAPE '\' OR app LIKE '%' || ?1 || '%' ESCAPE '\')
+            \\WHERE (literal_match OR content_kind=?2)
             \\  AND (pin IS NOT NULL OR id IN (
             \\        SELECT id FROM history_items WHERE pin IS NULL
             \\        ORDER BY last_copied_at DESC, id DESC LIMIT ?6))
@@ -1006,6 +1240,7 @@ fn appRefreshRows() !void {
     _ = sqlite.sqlite3_reset(stmt);
     try storage.bindText(stmt, 1, query);
     _ = sqlite.sqlite3_bind_int64(stmt, 6, g_app_max_items);
+    _ = sqlite.sqlite3_bind_int(stmt, 7, c.mz_task_enabled());
     while (try storage.stepRow(stmt)) {
         const title_txt = sqlite.sqlite3_column_text(stmt, 1) orelse @as([*c]const u8, @ptrCast(""));
         const app_txt = sqlite.sqlite3_column_text(stmt, 2) orelse @as([*c]const u8, @ptrCast(""));
@@ -1019,7 +1254,14 @@ fn appRefreshRows() !void {
         try strings.append(allocator, app_z);
         try strings.append(allocator, subtitle_z);
         try strings.append(allocator, source_z);
+        // The local Vision index must see images even when their title is just "[image]".
+        const hash = sqlite.sqlite3_column_text(stmt, 11);
+        const hash_z = if (hash != null) try allocator.dupeZ(u8, std.mem.span(hash)) else null;
+        if (hash_z) |z| try strings.append(allocator, z);
         try rows.append(allocator, .{
+            .content_hash = if (hash_z) |z| z.ptr else null,
+            .content_bytes = sqlite.sqlite3_column_int64(stmt, 13),
+            .needs_image_match = @intFromBool(sqlite.sqlite3_column_int(stmt, 12) == 0),
             .id = sqlite.sqlite3_column_int64(stmt, 0),
             .title = title_z.ptr,
             .subtitle = subtitle_z.ptr,
@@ -1033,14 +1275,37 @@ fn appRefreshRows() !void {
             .source_context = source_z.ptr,
         });
     }
-    c.mz_app_set_rows(rows.items.ptr, rows.items.len);
+    c.mz_app_set_rows(rows.items.ptr, rows.items.len, &g_app_query, request);
     c.mz_app_set_status_text("M");
 }
 
-pub export fn mz_app_copy_image_preview(row_id: i64, len_out: ?*usize) ?[*]const u8 {
+pub export fn mz_task_save(event: *const task_store.Event, hash: [*:0]const u8) c_int {
+    task_store.save(g_app_db orelse return 0, event.*, std.mem.span(hash)) catch return 0;
+    return 1;
+}
+
+pub export fn mz_task_load(events: [*]task_store.Event, capacity: usize) c_int {
+    return @intCast(task_store.load(g_app_db orelse return 0, events[0..capacity]) catch return -1);
+}
+
+pub export fn mz_task_advance(token: i64, stage: c_int) c_int {
+    task_store.advance(g_app_db orelse return 0, token, stage) catch return 0;
+    return 1;
+}
+
+pub export fn mz_task_forget() c_int {
+    task_store.forget(g_app_db orelse return 0) catch return 0;
+    return 1;
+}
+
+pub export fn mz_image_strings_json() [*:0]const u8 {
+    return @embedFile("image_strings.json");
+}
+
+pub export fn mz_app_copy_image_preview(row_id: i64, hash: [*:0]const u8, len_out: ?*usize) ?[*]const u8 {
     if (len_out) |len| len.* = 0;
     const db = g_app_db orelse return null;
-    const preview = db.readImagePreview(row_id, std.heap.c_allocator) catch return null;
+    const preview = db.readImagePreview(row_id, std.mem.span(hash), std.heap.c_allocator) catch return null;
     const bytes = preview orelse return null;
     if (len_out) |len| len.* = bytes.len;
     return bytes.ptr;

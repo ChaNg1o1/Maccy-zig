@@ -140,6 +140,7 @@ fn persistSnapshot(allocator: std.mem.Allocator, db: *storage.Db, snap: *const c
     if (snap.source_context != null) {
         db.setSourceContext(&hash_hex, std.mem.span(snap.source_context)) catch {};
     }
+    if (snap.task_source != null) c.mz_clipboard_stored(snap, &hash_hex, &title_buf, @intFromEnum(content_kind));
     return switch (outcome) {
         .inserted => .inserted,
         .duplicate => .duplicate,

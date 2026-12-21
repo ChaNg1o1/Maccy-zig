@@ -19,6 +19,7 @@ typedef struct MZSnapshot {
    * NULL unless Jev suggestions are on: it exists to describe candidates to
    * the model, so it is not collected for users who never ask it anything. */
   char *source_context;
+  void *task_source;
   size_t count;
   MZBlob *blobs;
   int has_maccy_marker;
@@ -36,6 +37,7 @@ int mz_clipboard_snapshot(MZSnapshot *out,
                           size_t enabled_count,
                           size_t max_blob_bytes);
 int64_t mz_clipboard_change_count(void);
+void mz_clipboard_stored(const MZSnapshot *snapshot, const uint8_t *hash, const char *title, int kind);
 void mz_clipboard_snapshot_free(MZSnapshot *snapshot);
 int mz_clipboard_write(const MZBlob *blobs, size_t count, const char *source_bundle);
 

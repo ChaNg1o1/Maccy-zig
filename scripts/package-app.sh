@@ -51,6 +51,7 @@ cp "$BIN" "$APP/Contents/MacOS/maccy-zig"
 cp assets/logo.png "$APP/Contents/Resources/logo.png"
 cp assets/logo-thumb.png "$APP/Contents/Resources/logo-thumb.png"
 cp assets/logo-mark.png "$APP/Contents/Resources/logo-mark.png"
+cp -R integrations "$APP/Contents/Resources/Integrations"
 chmod +x "$APP/Contents/MacOS/maccy-zig"
 
 if [ -n "$VERSION" ]; then

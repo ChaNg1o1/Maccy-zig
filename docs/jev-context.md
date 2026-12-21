@@ -1,11 +1,24 @@
 # What Jev is told, and why
 
-The suggestion is one `Choice` question. Its options are the visible clipboard
-entries plus `none`; its state is the destination field. Everything ordinal or
+The text baseline is a `Choice` question named `pick`. With images enabled and
+available, a second `Choice` named `visual` runs in the same request. Both see
+the destination and the same options, up to 12 rows plus `none`. By default these come from the first 12 visible rows after filtering. With separate [task ranking consent](task-memory.md), the local shortlist may include older rows. Everything ordinal or
 comparative in an option is computed in `src/macos_jev.m` before the request
 goes out, because [`jev-1.13` reads dates as text rather than ordered
 quantities](https://docs.typesafe.ai/model-jaggedness/jev-1.13) and is not a
 calculator.
+
+A decisive local prediction needs no network call. An opted-in shortlist adds coarse reasons and length categories. Its extra questions classify activity and expected content, ask whether the destination is ambiguous, and estimate each entry’s fit. Very low text fit or clear ambiguity can prevent displacement. These text checks have no access to the pictures and cannot veto a valid visual answer. The application never serializes the local event trail, location hashes, vectors or copy-side selection context into the request.
+
+## Optional visual evidence
+
+The [image input API](https://docs.typesafe.ai/images) accepts images in questions. The app keeps `state.destination` textual. Only `visual.instructions` sees the screen crop, and each candidate thumbnail appears only in the corresponding `visual.criteria` value. Every JPEG gets one UUID reference and one top-level JSON `assets` entry. Only requests with assets send `TypeSafe-Danger-Zone-Images: true`. The HTTP session is ephemeral and refuses redirects.
+
+Clipboard and screen sharing are separate permissions for the selected endpoint, both off initially. The master switch gates all recommendations and cloud searches. Clipboard images use ImageIO orientation correction and fresh sRGB encoding with a 720px long edge limit. The screen crop stays within the OCR band and uses a 1120px limit. Short sides are padded to 280px. The app drops a picture if the scan fails or detects a barcode or credential pattern. A missed detection can still disclose private information.
+
+Visual answers must name a candidate and return a valid distribution over the exact option set. A valid visual choice uses the normal acceptance rules, including abstention. Missing or malformed visual answers leave the text baseline available. HTTP 400, 413, 415 or 422 can trigger one retry without images at the same service inside the original 1.5s budget.
+
+The separate image search path uses the local in-memory OCR, palette, object labels, metadata and date filters to shortlist up to eight eligible rows. Each gets an independent `noul` question with its image, sharing only the search string as state. Exact matches stay first. Visual probabilities at or above 0.5 add matches, followed by weaker local hits. This request never includes the screen or other clipboard text. SQLite reads check both the row ID and content hash because clearing history can recycle IDs.
 
 ## One option, one sentence
 
@@ -138,8 +151,8 @@ filter also keeps this app's own panel out of the picture.
 | model load | ~12s, once per process | started at launch from `applicationDidFinishLaunching`, on a utility queue |
 | locating field and caret | a few ms | Accessibility reads run concurrently with `SCShareableContent` |
 | capture | ~25ms | started when the panel opens |
-| recognition | 90–200ms | overlaps the 200ms the panel already waits for rows |
-| top-up wait | ≤200ms | one rule for every app; returns at once when the read has landed, which it usually has |
+| recognition | 90–200ms in the original text measurements | overlaps the row refresh and Accessibility reads |
+| additional wait | ≤380ms | returns as soon as the current session's result is ready, including optional image screening |
 
 Three measured constraints shape it. Vision loads a model **per language set**,
 so `["zh-Hans", "en-US"]` is pinned everywhere — asking for `["en-US"]` alone
@@ -185,9 +198,9 @@ acceptance rule know nothing about the service; an `MZJevRoute` carries the only
 
 | | URL | model | credentials |
 | --- | --- | --- | --- |
-| TypeSafe | `https://api.typesafe.ai/v1/systemone` | `jev-latest` | TypeSafe key |
-| Vercel AI Gateway | `https://ai-gateway.vercel.sh/typesafe/v1/systemone` | `typesafe-ai/jev` | AI Gateway key |
-| custom | `<base URL>/v1/systemone` | `jev-latest` unless set | upstream's key, plus an optional extra header for the gateway itself |
+| TypeSafe | `https://api.typesafe.ai/v1/systemone` | `jev-1.16.0` | TypeSafe key |
+| Vercel AI Gateway | `https://ai-gateway.vercel.sh/typesafe/v1/systemone` | `typesafe-ai/jev-1.16.0` | AI Gateway key |
+| custom | `<base URL>/v1/systemone` | `jev-1.16.0` unless set | upstream's key, plus an optional extra header for the gateway itself |
 
 Base URLs follow the SDKs' convention (everything before `/v1/systemone`), a pasted full endpoint is cut
 back to it, and only `https://` is accepted because the key and clipboard previews travel there. Each
@@ -253,7 +266,7 @@ capture is held as an image, so turning tracing off leaves nothing behind.
 
 ## Measuring instead of guessing
 
-Every paste made from the panel while Jev is on stores one row in
+The panel snapshots its suggestion and takes the current sample before hiding. A paste with a prepared question stores one row in
 `jev_samples`: the question's *ingredients* (destination context and candidate
 records, not the finished request), the row that was pasted, its list position,
 and what Jev had proposed. `paste_events.row_rank` records the list position of
@@ -263,7 +276,7 @@ every paste regardless.
 /Applications/MaccyZig.app/Contents/MacOS/maccy-zig jev-eval --limit 50
 ```
 
-replays the latest samples through the **current** request builder and
+replays the text ingredients of the latest samples through the **current** request builder and
 acceptance rule, one billed request each, and reports top-1 agreement,
 coverage, precision, and the count that matters most: accepted-and-wrong, i.e.
 selections that would have been yanked to the wrong row. It must be the binary
@@ -284,6 +297,12 @@ sample returns the shell command at p=0.96.
 Two caveats the report prints itself: agreement on samples where a live
 suggestion was on screen is inflated by anchoring, and the free row-0 baseline
 from `paste_events` is what any suggestion has to beat.
+
+### Offline image report
+
+`maccy-zig jev-report --limit 100` compares the two decisions recorded at paste time. Only requests prepared with images and followed by a recorded paste enter the report. Latency percentiles cover responses received within the deadline before paste, including successful text retries. Paired accuracy requires both valid answers and an identifiable default. Abstaining leaves the default selected. A wrong move means actively displacing it with a different, incorrect row. The displayed choice can influence the user's selection. These figures measure agreement with the recorded paste.
+
+Image bytes and asset references never enter the evaluation table. Replaying an old row ID against current image data could disclose a different picture, so `jev-eval` remains a text replay.
 
 ### The shadow question
 
@@ -321,16 +340,9 @@ Closed by this audit — all generic Accessibility reads, none app-specific:
 
 Still open:
 
-* **Entry length.** Candidates carry a 200-character preview of a title the
-  capture path already truncated to 256 bytes, so a five-thousand-character
-  entry and a one-line entry can look alike. Needs the real length from
-  `history_contents`, described in words (the model is weak on numbers).
-* **Candidate recall.** Only the 12 visible rows are candidates. An entry this
-  user pastes into this app every day but last copied a week ago can never be
-  suggested. `jev-eval` reports "wanted entry was among the candidates" to size
-  this before building retrieval from `paste_events`.
-* **Model version.** `jev-latest` is an alias that moves, and the docs say to
-  pin the version when thresholds are tuned against it. Ours are.
+* **Entry length.** The opt-in extended shortlist now distinguishes short, preview-truncated and long text using the preferred plain-text payload length. The preview itself stays bounded.
+* **Candidate recall.** The optional local ranker now searches the retained history under the active filters. Sharing a broader shortlist with Jev requires its own consent.
+* **Model version.** The built-in services now pin 1.16. The historical measurements below used 1.13 and only text.
 
 ### Model use: one opaque Choice versus the documented pattern
 

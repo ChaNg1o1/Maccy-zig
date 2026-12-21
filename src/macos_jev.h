@@ -16,6 +16,12 @@ typedef struct MZJevCandidate {
   const char *source_app;
   /// MZAppContentKind value.
   int content_kind;
+  /// Present only for images that passed the local privacy scan.
+  const char *image_hash;
+  /// Optional coarse evidence only, never the underlying local context.
+  const char *task_hint;
+  int original_rank;
+  int64_t content_bytes;
   /// Unix seconds the entry was last copied. Turned into a described age in
   /// code: jev-1.13 reads dates as text, not as ordered quantities, so a raw
   /// timestamp is something it cannot rank.
@@ -43,6 +49,11 @@ typedef struct MZJevCandidate {
 BOOL mz_jev_enabled(void);
 void mz_jev_set_enabled(BOOL enabled);
 
+/// Independent, endpoint-specific consent. The master switch gates both.
+BOOL mz_jev_clipboard_images(void);
+BOOL mz_jev_screen_image(void);
+void mz_jev_set_images(BOOL clipboard, BOOL screen);
+
 /// Where requests go. All of these speak TypeSafe's own wire format -- Vercel
 /// AI Gateway through its TypeSafe-compatible API, a custom endpoint by being a
 /// transparent proxy in front of TypeSafe (a Cloudflare AI Gateway custom
@@ -57,6 +68,9 @@ MZJevService mz_jev_service(void);
 void mz_jev_set_service(MZJevService service);
 /// "TypeSafe", "Vercel AI Gateway", or the custom endpoint's host.
 NSString *mz_jev_service_name(void);
+NSString *mz_jev_image_endpoint(void);
+NSDictionary *mz_jev_ax_context(pid_t pid, BOOL panel);
+id mz_jev_captured_focus(pid_t pid);
 
 /// The custom service. The base URL follows the SDKs' convention: everything
 /// before /v1/systemone. The extra header is for gateways that authenticate
@@ -98,6 +112,7 @@ void mz_jev_capture_focus(pid_t pid);
 typedef struct {
   CGRect field;  ///< the focused element; CGRectNull when the app reports none
   CGRect caret;  ///< the insertion point inside it; CGRectNull when the app does not say
+  BOOL secure;   ///< Never capture pixels from a known secure field.
 } MZJevPasteTarget;
 
 /// Reads the element remembered by mz_jev_capture_focus. Talks to the target
@@ -112,13 +127,19 @@ MZJevPasteTarget mz_jev_paste_target(pid_t pid);
 void mz_jev_suggest(pid_t target_pid,
                     const MZJevCandidate *candidates,
                     size_t count,
+                    NSTimeInterval opened_at,
                     void (^completion)(int64_t row_id,
                                        double confidence,
                                        NSArray<NSNumber *> *runner_ups,
-                                       NSString *status));
+                                       NSString *status,
+                                       BOOL visual));
 
-/// The ingredients of the most recent question -- destination context and
-/// candidate records, as JSON -- or nil if none was built since the last take.
+/// Only used for explicit searches in the Images tab. Shares no destination.
+void mz_jev_search_images(NSString *query, NSDictionary<NSNumber *, NSString *> *hashes,
+                          void (^completion)(NSDictionary<NSNumber *, NSNumber *> *scores, NSString *failure));
+
+/// Text ingredients and numeric live decisions only, without image data or
+/// asset references. Nil when the current request has not built a sample.
 /// Taking clears it, so one question is never attributed to two pastes.
 /// Stored with the paste it led to, this is one evaluation sample.
 NSString *mz_jev_take_last_sample(void);
